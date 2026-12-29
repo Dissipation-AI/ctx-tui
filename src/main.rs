@@ -14,7 +14,7 @@ use conn::Conn;
 use crossterm::event::{
     self, Event as Input, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ctx::{Tab, TabId};
+use ctx::Tab;
 use ctx_protocol::*;
 use rows::Row;
 use std::path::PathBuf;
@@ -32,8 +32,8 @@ pub enum Event {
     Down(u64, String),
     /// What `ctx list tabs` said, and what it was asked for.
     Tabs(For, Result<Vec<Tab>, String>),
-    Opened(Result<TabId, String>),
-    Closed(TabId, Result<(), String>),
+    Opened(Result<u64, String>),
+    Closed(u64, Result<(), String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -80,7 +80,7 @@ struct App {
     socket: String,
     conn: Option<Conn>,
     serial: u64,
-    shown: Option<TabId>,
+    shown: Option<u64>,
     screen: Screen,
     still: Option<Still>,
     press: Option<Press>,
@@ -132,13 +132,13 @@ impl App {
     }
 
     fn info(&self) -> Option<&Tab> {
-        self.tabs.iter().find(|t| Some(&t.id) == self.shown.as_ref())
+        self.tabs.iter().find(|t| Some(t.number) == self.shown)
     }
 
-    fn show(&mut self, id: TabId) {
+    fn show(&mut self, tab: u64) {
         self.list = None;
         self.all = true;
-        if self.shown.as_ref() == Some(&id) && self.conn.is_some() {
+        if self.shown == Some(tab) && self.conn.is_some() {
             return;
         }
         self.still = None;
@@ -147,11 +147,11 @@ impl App {
         self.conn = None;
         self.screen = Screen::default();
         let look = self.term.look.as_ref();
-        match Conn::open(&id, &self.socket, self.serial, look, self.tab_size(), &self.events) {
+        match Conn::open(tab, &self.socket, self.serial, look, self.tab_size(), &self.events) {
             Ok(c) => {
                 self.conn = Some(c);
-                remember(&id);
-                self.shown = Some(id);
+                remember(tab);
+                self.shown = Some(tab);
             }
             Err(e) => {
                 self.shown = None;
@@ -163,7 +163,7 @@ impl App {
 
     fn open_list(&mut self) {
         self.still = None;
-        self.list = Some(List { selected: self.shown.clone(), ..List::default() });
+        self.list = Some(List { selected: self.shown, ..List::default() });
         self.all = true;
         self.list_tabs(For::List);
     }
@@ -209,10 +209,10 @@ impl App {
             Action::Open(id) => self.show(id),
             Action::Close => {
                 let Some(l) = &self.list else { return };
-                let Some(id) = l.current(&self.tabs).map(|t| t.id.clone()) else { return };
-                let anyway = l.refused.as_ref() == Some(&id);
+                let Some(id) = l.current(&self.tabs).map(|t| t.number) else { return };
+                let anyway = l.refused == Some(id);
                 self.later(move || {
-                    let r = ctx::close_tab(&id, anyway);
+                    let r = ctx::close_tab(id, anyway);
                     Event::Closed(id, r)
                 });
             }
@@ -281,12 +281,12 @@ impl App {
         match why {
             For::List => {}
             For::Step(by) => {
-                let Some(at) = self.tabs.iter().position(|t| Some(&t.id) == self.shown.as_ref()) else { return };
+                let Some(at) = self.tabs.iter().position(|t| Some(t.number) == self.shown) else { return };
                 let to = (at as isize + by).rem_euclid(self.tabs.len() as isize) as usize;
                 if to == at {
                     return self.say("This is the only tab.");
                 }
-                let id = self.tabs[to].id.clone();
+                let id = self.tabs[to].number;
                 self.show(id);
             }
             For::Gone(_) if self.tabs.is_empty() => self.leave = Some(Ok(())),
@@ -299,10 +299,10 @@ impl App {
             }
             For::Start(name) => {
                 let wanted = |t: &&Tab| match &name {
-                    Some(n) => t.name.eq_ignore_ascii_case(n) || t.id.number.to_string() == *n,
-                    None => remembered().as_ref() == Some(&t.id),
+                    Some(n) => t.name.eq_ignore_ascii_case(n) || t.number.to_string() == *n,
+                    None => remembered() == Some(t.number),
                 };
-                match (self.tabs.iter().find(wanted).map(|t| t.id.clone()), name) {
+                match (self.tabs.iter().find(wanted).map(|t| t.number), name) {
                     (Some(id), _) => {
                         self.show(id);
                         self.opened();
@@ -320,7 +320,6 @@ impl App {
 
     fn on_server(&mut self, m: StreamOut) {
         let Some(conn) = &mut self.conn else { return };
-        let owner = self.shown.as_ref().and_then(|s| s.owner.clone());
         match m {
             StreamOut::Screen(u) if u.tab == conn.tab => self.on_screen(u),
             StreamOut::Reply { id, response: Response::Ok(Output::History(h)) } => {
@@ -335,9 +334,9 @@ impl App {
                     let name = self.info().map(|t| t.name.clone()).unwrap_or("The tab".into());
                     return self.gone(format!("{name} ended."));
                 };
-                let mut new = ctx::tab_from(t, w.name.as_deref(), owner.as_deref(), 0);
+                let mut new = ctx::tab_from(t, w.name.as_deref(), 0);
                 new.window = w.number;
-                match self.tabs.iter_mut().find(|t| t.id == new.id) {
+                match self.tabs.iter_mut().find(|t| t.number == new.number) {
                     Some(old) => {
                         new.depth = old.depth;
                         self.bar |= *old != new;
@@ -349,17 +348,8 @@ impl App {
                     }
                 }
             }
-            // `ctx show`: whoever asked wants this tab looked at. An agent's server can only bring
-            // up its own tabs, or it could choose where the next thing typed goes.
-            StreamOut::Show { tab } => match (peer::split(tab), owner) {
-                ((None, number), owner) => self.show(TabId { owner, number }),
-                ((Some(uid), number), None) => {
-                    if let Some(a) = peer::account_of(uid) {
-                        self.show(TabId { owner: Some(a.name), number });
-                    }
-                }
-                _ => {}
-            },
+            // `ctx show`: whoever asked wants this tab looked at. (Not another account's.)
+            StreamOut::Show { tab } if peer::split(tab).0.is_none() => self.show(tab),
             // Programs may set the clipboard: the one of the terminal this runs in.
             StreamOut::Clipboard { tab, text } if tab == conn.tab => copy(&text),
             StreamOut::Hand { id, what } => {
@@ -488,6 +478,10 @@ impl App {
                 l.search.clear();
                 l.searched(&self.tabs);
             }
+            // The tabs before and after, for terminals that can't send ctrl-< and ctrl->: a name
+            // can't have < or > in it, so there's nothing to look for with them.
+            KeyCode::Char('<') | KeyCode::Left if l.search.is_empty() => self.act(Action::Previous),
+            KeyCode::Char('>') | KeyCode::Right if l.search.is_empty() => self.act(Action::Next),
             KeyCode::Char(c) if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) => {
                 l.search.push(c);
                 l.searched(&self.tabs);
@@ -501,7 +495,7 @@ impl App {
             KeyCode::Down => l.step(&self.tabs, 1),
             KeyCode::PageUp => l.step(&self.tabs, -page),
             KeyCode::PageDown => l.step(&self.tabs, page),
-            KeyCode::Enter => match l.current(&self.tabs).map(|t| t.id.clone()) {
+            KeyCode::Enter => match l.current(&self.tabs).map(|t| t.number) {
                 Some(id) => self.act(Action::Open(id)),
                 None => {
                     let name = Some(l.search.trim().to_string()).filter(|s| !s.is_empty());
@@ -627,7 +621,7 @@ impl App {
         if let Some(l) = &mut self.list {
             self.buttons.clear();
             let size = (width, height);
-            l.draw(&mut out, &self.theme, size, &self.tabs, self.shown.as_ref(), notice, &mut self.buttons);
+            l.draw(&mut out, &self.theme, size, &self.tabs, self.shown, notice, &mut self.buttons);
             out.push_str("\x1b[6 q\x1b[?25h");
         } else {
             for y in 0..rows {
@@ -646,7 +640,7 @@ impl App {
             }
             if self.all || self.bar {
                 self.buttons.clear();
-                let tab = self.tabs.iter().find(|t| Some(&t.id) == self.shown.as_ref());
+                let tab = self.tabs.iter().find(|t| Some(t.number) == self.shown);
                 let up = self.still.as_ref().map_or(0, |s| s.offset);
                 let at = (width, rows);
                 ui::bar(&mut out, &self.theme, at, tab, notice, up, self.term.kitty, &mut self.buttons);
@@ -730,16 +724,14 @@ fn memory() -> Option<PathBuf> {
     Some(dir.join("last-tab"))
 }
 
-fn remember(id: &TabId) {
+fn remember(tab: u64) {
     let Some(p) = memory() else { return };
     let _ = p.parent().map(std::fs::create_dir_all);
-    let _ = std::fs::write(p, format!("{} {}\n", id.number, id.owner.as_deref().unwrap_or("")));
+    let _ = std::fs::write(p, format!("{tab}\n"));
 }
 
-fn remembered() -> Option<TabId> {
-    let s = std::fs::read_to_string(memory()?).ok()?;
-    let (number, owner) = s.trim_end_matches('\n').split_once(' ')?;
-    Some(TabId { owner: Some(owner.to_string()).filter(|o| !o.is_empty()), number: number.parse().ok()? })
+fn remembered() -> Option<u64> {
+    std::fs::read_to_string(memory()?).ok()?.trim().parse().ok()
 }
 
 /// Being killed, or losing the line, ends it like leaving does: with the terminal as it was.
@@ -825,7 +817,9 @@ fn main() {
     let name = match args.iter().map(|a| &a[..]).collect::<Vec<_>>()[..] {
         ["--help" | "-h" | "help"] => return println!("{HELP}"),
         ["--version" | "version"] => {
-            return println!("ctx-tui {} (protocol {PROTOCOL_VERSION})", env!("CARGO_PKG_VERSION"));
+            // As every piece of ctx says it, for `ctx update` and `ctx status`.
+            let me = concat!(env!("CARGO_PKG_VERSION"), "+", env!("CTX_TUI_COMMIT"));
+            return println!("ctx-tui {me} (ctx {COMMIT}, protocol {PROTOCOL_VERSION})");
         }
         [] => None,
         [name] => Some(name.to_string()),
