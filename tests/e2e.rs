@@ -54,8 +54,12 @@ impl Drop for Server {
     }
 }
 
+fn ctx_bin() -> String {
+    std::env::var("CTX_BIN").unwrap_or("ctx".into())
+}
+
 fn command(dir: &std::path::Path) -> Command {
-    let mut c = Command::new(std::env::var("CTX_BIN").unwrap_or("ctx".into()));
+    let mut c = Command::new(ctx_bin());
     c.env("CTX_HOME", dir).env("HOME", dir.join("home")).env("LANG", "C.UTF-8").current_dir(dir);
     c.env_remove("CTX_TAB").env_remove("CTX_AGENT_NAME");
     c
@@ -85,7 +89,12 @@ impl Tui {
         if !self.outer.ctx(&["list", "tabs"]).contains("\"T\"") {
             self.outer.ctx(&["open", "tab", "named", "T"]);
         }
-        let run = format!("env -u CTX_TAB CTX_HOME={} {}", self.inner.dir.display(), env!("CARGO_BIN_EXE_ctx-tui"));
+        let run = format!(
+            "env -u CTX_TAB CTX_BIN={} CTX_HOME={} {}",
+            ctx_bin(),
+            self.inner.dir.display(),
+            env!("CARGO_BIN_EXE_ctx-tui")
+        );
         self.outer.ctx(&["run", "in", "T", &run, "without", "waiting"]);
         self.sees("Tabs ctrl-]");
     }
