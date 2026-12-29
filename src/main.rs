@@ -766,8 +766,9 @@ an ssh login starts: https://github.com/Dissipation-AI/ctx-tui#at-login";
 fn start(name: Option<String>) -> Result<(), String> {
     // Before the screen changes, so that what's wrong with ctx is said in plain sight.
     let socket = ctx::socket()?;
-    let term = Term::enter().map_err(|e| format!("ctx-tui needs a terminal: {e}"))?;
+    let mut term = Term::enter().map_err(|e| format!("ctx-tui needs a terminal: {e}"))?;
     let kitty = term.kitty;
+    let early = std::mem::take(&mut term.early);
     let (tx, rx) = sync_channel(256);
     hear_signals(tx.clone());
     let keys = tx.clone();
@@ -803,7 +804,7 @@ fn start(name: Option<String>) -> Result<(), String> {
         bar: true,
         motion: false,
         opening: true,
-        typed: Vec::new(),
+        typed: early.into_iter().map(Input::Key).collect(),
         leave: None,
     };
     app.list_tabs(For::Start(name));
