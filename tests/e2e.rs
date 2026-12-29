@@ -231,6 +231,24 @@ fn switching_opening_searching_and_closing() {
     t.start();
     t.draws("first-42");
 
+    // Killed, it leaves the terminal as it was: the shell's screen is back.
+    let me = t.inner.dir.display().to_string();
+    let ps = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output().unwrap();
+    let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+    let tui = env!("CARGO_BIN_EXE_ctx-tui");
+    let of = |pid: &str| Command::new("ps").args(["eww", "-p", pid]).output().map(|o| o.stdout).unwrap();
+    let pid = ps
+        .lines()
+        .filter_map(|l| l.trim().split_once(' '))
+        .find(|(pid, c)| c.trim() == tui && String::from_utf8_lossy(&of(pid)).contains(&me))
+        .expect("ctx-tui is running")
+        .0;
+    Command::new("kill").arg(pid).status().unwrap();
+    t.outer.ctx(&["wait", "until", "T", "is", "idle"]);
+    t.sees("% env -u");
+    t.start();
+    t.draws("first-42");
+
     // A shell that ends leads to the list; the last one ends ctx-tui, as a logout does.
     t.enter("exit");
     t.sees("Search");

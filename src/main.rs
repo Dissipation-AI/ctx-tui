@@ -26,7 +26,7 @@ use ui::{Action, List, Theme};
 
 pub enum Event {
     Input(Input),
-    /// The terminal is gone.
+    /// The terminal is gone, or it's told to end.
     Hangup,
     Server(u64, StreamOut),
     Down(u64, String),
@@ -742,6 +742,26 @@ fn remembered() -> Option<TabId> {
     Some(TabId { owner: Some(owner.to_string()).filter(|o| !o.is_empty()), number: number.parse().ok()? })
 }
 
+/// Being killed, or losing the line, ends it like leaving does: with the terminal as it was.
+/// (Called before other threads start, so that they leave these signals to this one.)
+fn hear_signals(events: SyncSender<Event>) {
+    // SAFETY: a set that's initialised before it's used, and valid pointers.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    std::thread::spawn(move || {
+        let mut signal = 0;
+        // SAFETY: as above.
+        unsafe { libc::sigwait(&set, &mut signal) };
+        let _ = events.send(Event::Hangup);
+    });
+}
+
 const HELP: &str = "\
 ctx-tui: the ctx tabs of this machine, in this terminal.
 
@@ -757,6 +777,7 @@ fn start(name: Option<String>) -> Result<(), String> {
     let term = Term::enter().map_err(|e| format!("ctx-tui needs a terminal: {e}"))?;
     let kitty = term.kitty;
     let (tx, rx) = sync_channel(256);
+    hear_signals(tx.clone());
     let keys = tx.clone();
     std::thread::spawn(move || {
         while let Ok(e) = event::read() {
