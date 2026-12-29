@@ -349,12 +349,17 @@ impl App {
                     }
                 }
             }
-            // `ctx show`: whoever asked wants this tab looked at.
-            StreamOut::Show { tab } => {
-                let (uid, number) = peer::split(tab);
-                let owner = uid.and_then(peer::account_of).map(|a| a.name).or(owner.filter(|_| uid.is_none()));
-                self.show(TabId { owner, number });
-            }
+            // `ctx show`: whoever asked wants this tab looked at. An agent's server can only bring
+            // up its own tabs, or it could choose where the next thing typed goes.
+            StreamOut::Show { tab } => match (peer::split(tab), owner) {
+                ((None, number), owner) => self.show(TabId { owner, number }),
+                ((Some(uid), number), None) => {
+                    if let Some(a) = peer::account_of(uid) {
+                        self.show(TabId { owner: Some(a.name), number });
+                    }
+                }
+                _ => {}
+            },
             // Programs may set the clipboard: the one of the terminal this runs in.
             StreamOut::Clipboard { tab, text } if tab == conn.tab => copy(&text),
             StreamOut::Hand { id, what } => {
