@@ -276,8 +276,15 @@ fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
     let t = Tui::new("b");
     t.start();
 
+    // Scrolling up with nothing above doesn't stop the tab from being shown.
+    t.enter("clear; printf '\\033[3J'; echo no''thing");
+    t.sees("nothing");
+    t.mouse(64, (5, 5), 'M');
+    t.inner.ctx(&["run", "in", "tab", "1", "echo still li''ve"]);
+    t.sees("still live");
+
     // Scrollback, wide characters and colours: what's drawn is what the tab has.
-    t.enter("clear; seq 1 300; echo '漢字 é 🎉 end'; printf '\\033[31mred\\033[0m │──│\\n'");
+    t.enter("clear; seq 1 300; echo '漢字 é 🎉 end'; printf '\\033[31mred\\033[0m │%s│\\n' ──");
     t.draws("│──│");
     t.mouse(64, (5, 5), 'M');
     t.sees("3 lines up");

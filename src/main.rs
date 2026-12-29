@@ -602,8 +602,8 @@ impl App {
             let id = c.request(Request::History { tab: c.tab, from: Some(from), count });
             still.asked(id);
         }
-        // Back at the bottom: live again.
-        if up < 0 && still.offset == 0 && still.selection.is_none() {
+        // Back at the bottom, or there's nothing above: live again.
+        if still.offset == 0 && still.selection.is_none() && (up < 0 || !still.waiting()) {
             self.still = None;
         }
         self.all = true;
