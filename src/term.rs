@@ -1,0 +1,133 @@
+//! The terminal ctx-tui runs in: its modes, and what it says about itself.
+
+use ctx_protocol::{CursorShape, Look};
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+pub struct Term {
+    /// It speaks the kitty keyboard protocol, so ctrl-< and shift-enter exist.
+    pub kitty: bool,
+    /// Its colours, when it says: tabs are drawn with them.
+    pub look: Option<Look>,
+}
+
+/// Alternate screen, no wrapping, mouse buttons and wheel (SGR), bracketed paste, focus.
+const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
+const LEAVE: &str =
+    "\x1b[?2026l\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?7h\x1b[0 q\x1b[0m\x1b[?25h";
+
+pub fn write(bytes: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+impl Term {
+    pub fn enter() -> std::io::Result<Term> {
+        crossterm::terminal::enable_raw_mode()?;
+        let answers = ask();
+        let kitty = find(&answers, "\x1b[?", "u").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        write(ENTER.as_bytes());
+        if kitty {
+            write(b"\x1b[>1u");
+        }
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |p| {
+            leave(kitty);
+            hook(p);
+        }));
+        Ok(Term { kitty, look: look(&answers) })
+    }
+}
+
+pub fn leave(kitty: bool) {
+    if kitty {
+        write(b"\x1b[<u");
+    }
+    write(LEAVE.as_bytes());
+    write(b"\x1b[?1049l");
+    let _ = crossterm::terminal::disable_raw_mode();
+}
+
+/// Ask for its colours and keyboard protocol. Every terminal answers the last question (what it
+/// is), so there's no waiting for ones it doesn't know; the limit is for a very slow line.
+fn ask() -> String {
+    let mut q = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+    for i in 0..16 {
+        q.push_str(&format!("\x1b]4;{i};?\x1b\\"));
+    }
+    q.push_str("\x1b[?u\x1b[c");
+    write(q.as_bytes());
+    let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+    let end = Instant::now() + Duration::from_secs(3);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd.
+        if unsafe { libc::poll(&mut p, 1, left.as_millis() as i32) } <= 0 {
+            break;
+        }
+        // SAFETY: buf is valid for its length. (Not std's stdin, which would buffer ahead.)
+        let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n <= 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n as usize]);
+        if find(&String::from_utf8_lossy(&got), "\x1b[?", "c").is_some() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// What's between `start` and `end` in an answer (parameters only, so not across answers).
+fn find<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    s.match_indices(start).find_map(|(i, _)| {
+        let rest = &s[i + start.len()..];
+        let n = rest.find(|c: char| !c.is_ascii_digit() && c != ';')?;
+        rest[n..].starts_with(end).then_some(&rest[..n])
+    })
+}
+
+/// `rgb:ffff/8080/00` → its colour.
+fn color(s: &str, which: &str) -> Option<[u8; 3]> {
+    let at = s.find(&format!("\x1b]{which};rgb:"))? + which.len() + 7;
+    let end = s[at..].find(['\x1b', '\x07'])? + at;
+    let mut parts = s[at..end].split('/').map(|h| {
+        let v = u32::from_str_radix(h, 16).ok()?;
+        let max = (1u32 << (4 * h.len().min(4))) - 1;
+        Some((v * 255 / max) as u8)
+    });
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+fn look(answers: &str) -> Option<Look> {
+    let (foreground, background) = (color(answers, "10")?, color(answers, "11")?);
+    let palette =
+        (0..16).map(|i| color(answers, &format!("4;{i}")).unwrap_or(ctx_protocol::sgr::DEFAULT_ANSI[i])).collect();
+    let light = |c: [u8; 3]| c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32;
+    Some(Look {
+        palette,
+        foreground,
+        background,
+        cursor: foreground,
+        dark: light(background) < light(foreground),
+        cursor_shape: CursorShape::Block,
+        cursor_blink: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_understood() {
+        let a = "\x1b]10;rgb:ffff/ffff/ffff\x1b\\\x1b]11;rgb:1e1e/20/0000\x07\x1b]4;1;rgb:ff/00/00\x1b\\\x1b[?0u\x1b[?62;22c";
+        let l = look(a).unwrap();
+        assert_eq!((l.foreground, l.background, l.palette[1]), ([255; 3], [30, 32, 0], [255, 0, 0]));
+        assert!(l.dark);
+        assert_eq!(find(a, "\x1b[?", "u"), Some("0"));
+        assert_eq!(find(a, "\x1b[?", "c"), Some("62;22"));
+        assert!(look("\x1b[?1;2c").is_none());
+    }
+}

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, zig: x86_64-linux }
+          - { os: macos-15, zig: aarch64-macos }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ctx-tui
+
+      - name: The ctx this is built for (Cargo.lock's)
+        run: |
+          sha=$(sed -n 's/^source = "git+https:\/\/github.com\/Dissipation-AI\/ctx#\(.*\)"$/\1/p' ctx-tui/Cargo.lock | head -1)
+          git clone -q https://github.com/Dissipation-AI/ctx.git && git -C ctx checkout -q "$sha"
+
+      - name: Zig, which ctx needs
+        run: |
+          curl -sSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.zig }}-${ZIG_VERSION}.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          echo "ZIG=$RUNNER_TEMP/zig-${{ matrix.zig }}-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+
+      - name: zsh, for the tests' tabs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y zsh
+          # Group-writable on the runner, so zsh would stop at a question before its first prompt.
+          zsh -c 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod g-w,o-w
+
+      - name: Rust toolchain
+        working-directory: ctx-tui
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            ctx-tui
+            ctx
+
+      - name: Format and lint
+        working-directory: ctx-tui
+        run: cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings
+
+      - name: ctx
+        working-directory: ctx
+        run: cargo build --bin ctx --bin ctx-launch
+
+      - name: Tests
+        working-directory: ctx-tui
+        run: CTX_BIN=$PWD/../ctx/target/debug/ctx cargo test --locked
+
+      - name: Release build
+        working-directory: ctx-tui
+        run: cargo build --locked --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ctx-tui-${{ matrix.zig }}
+          path: ctx-tui/target/release/ctx-tui
