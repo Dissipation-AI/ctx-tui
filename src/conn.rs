@@ -2,7 +2,6 @@
 //! way CTX.app does it. ctx's server is the terminal emulator, so there's none here.
 
 use crate::Event;
-use crate::ctx::TabId;
 use ctx_protocol::*;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::SyncSender;
@@ -14,14 +13,8 @@ pub struct Conn {
     next_id: u64,
 }
 
-fn open(id: &TabId, socket: &str) -> Result<UnixStream, String> {
-    let stream = match &id.owner {
-        None => UnixStream::connect(socket).map_err(|e| format!("No ctx server at {socket}: {e}"))?,
-        Some(name) => {
-            let a = peer::account_named(name).ok_or(format!("There's no account \"{name}\"."))?;
-            peer::connect(&a).map_err(|e| format!("Couldn't reach {name}'s tabs: {e:?}"))?
-        }
-    };
+fn open(socket: &str) -> Result<UnixStream, String> {
+    let stream = UnixStream::connect(socket).map_err(|e| format!("No ctx server at {socket}: {e}"))?;
     let set = |r: std::io::Result<()>| r.map_err(|e| e.to_string());
     set(stream.set_read_timeout(Some(Duration::from_secs(5))))?;
     set(stream.set_write_timeout(Some(Duration::from_secs(5))))?;
@@ -53,14 +46,14 @@ fn open(id: &TabId, socket: &str) -> Result<UnixStream, String> {
 impl Conn {
     /// `serial` marks this connection's events, so that ones of an earlier one still queued can be told.
     pub fn open(
-        id: &TabId,
+        tab: u64,
         socket: &str,
         serial: u64,
         look: Option<&Look>,
         size: (u16, u16),
         events: &SyncSender<Event>,
     ) -> Result<Conn, String> {
-        let stream = open(id, socket)?;
+        let stream = open(socket)?;
         let mut reader = peer::Reader::new(stream.try_clone().map_err(|e| e.to_string())?);
         let tx = events.clone();
         std::thread::spawn(move || {
@@ -79,13 +72,13 @@ impl Conn {
             };
             let _ = tx.send(Event::Down(serial, why));
         });
-        let mut c = Conn { stream, tab: id.number, next_id: 1 };
+        let mut c = Conn { stream, tab, next_id: 1 };
         if let Some(l) = look {
-            c.request(Request::SetLook { tab: id.number, look: l.clone() });
+            c.request(Request::SetLook { tab, look: l.clone() });
         }
         // Sized first, so the first full screen is already the right one.
         c.resize(size);
-        c.request(Request::Subscribe { tabs: vec![id.number] });
+        c.request(Request::Subscribe { tabs: vec![tab] });
         c.input(AppInput::Focus(true));
         Ok(c)
     }

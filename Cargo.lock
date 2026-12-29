@@ -48,7 +48,6 @@ dependencies = [
 [[package]]
 name = "ctx-protocol"
 version = "0.1.0"
-source = "git+https://github.com/Dissipation-AI/ctx#dabc3bb93aeca101cce1ed2fe3c7f24a164c7f97"
 dependencies = [
  "libc",
  "postcard",

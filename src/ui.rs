@@ -1,6 +1,6 @@
 //! What ctx-tui draws itself: the bar under a tab, and the list of tabs.
 
-use crate::ctx::{Tab, TabId};
+use crate::ctx::Tab;
 use ctx_protocol::Look;
 use std::fmt::Write;
 use std::ops::Range;
@@ -13,7 +13,7 @@ pub enum Action {
     Tabs,
     New,
     Back,
-    Open(TabId),
+    Open(u64),
     Close,
     Leave,
 }
@@ -128,10 +128,15 @@ pub fn bar(
     keys: bool,
     buttons: &mut Vec<Button>,
 ) {
-    let roomy = width >= 90 && keys;
+    // Without them, the same after ctrl-].
+    let (back, on) = match (width >= 90, keys) {
+        (true, true) => ("ctrl-<", "ctrl->"),
+        (true, false) => ("ctrl-] <", "ctrl-] >"),
+        _ => ("", ""),
+    };
     let mut l = Line::new(out, y, width);
-    l.button(t, "‹", if roomy { "ctrl-<" } else { "" }, Action::Previous, buttons);
-    l.button(t, "›", if roomy { "ctrl->" } else { "" }, Action::Next, buttons);
+    l.button(t, "‹", back, Action::Previous, buttons);
+    l.button(t, "›", on, Action::Next, buttons);
     let right = [("New", "", Action::New), ("Tabs", "ctrl-]", Action::Tabs)];
     let right_at = width.saturating_sub(right.iter().map(|(a, b, _)| size(a, b)).sum());
     l.put(&t.bar, " ");
@@ -140,12 +145,8 @@ pub fn bar(
     } else if scrolled > 0 {
         l.cell(&t.bar, &format!("{scrolled} lines up. Type to go back down."), right_at);
     } else if let Some(tab) = tab {
-        let who = tab.id.owner.as_ref().map(|o| format!("{o}: ")).unwrap_or_default();
-        l.cell(
-            &format!("{};1", t.bar),
-            &format!("{who}{}", tab.name),
-            (l.col + who.width() + tab.name.width() + 1).min(right_at),
-        );
+        let end = (l.col + tab.name.width() + 1).min(right_at);
+        l.cell(&format!("{};1", t.bar), &tab.name, end);
         for s in [&tab.running, &tab.folder] {
             // Not again when the name is made of it.
             if !s.is_empty() && *s != tab.name && l.col + 2 < right_at {
@@ -164,11 +165,11 @@ pub fn bar(
 #[derive(Default)]
 pub struct List {
     pub search: String,
-    pub selected: Option<TabId>,
+    pub selected: Option<u64>,
     /// The first line in view.
     pub top: usize,
     /// ctx wouldn't close this tab (something is running in it); asking again insists.
-    pub refused: Option<TabId>,
+    pub refused: Option<u64>,
 }
 
 impl List {
@@ -177,7 +178,7 @@ impl List {
     }
 
     fn position(&self, found: &[&Tab]) -> usize {
-        found.iter().position(|t| Some(&t.id) == self.selected.as_ref()).unwrap_or(0)
+        found.iter().position(|t| Some(t.number) == self.selected).unwrap_or(0)
     }
 
     /// The selected tab: the first one when the one selected isn't in the list any more.
@@ -191,14 +192,14 @@ impl List {
         let search = self.search.to_lowercase();
         let found = self.found(tabs);
         let named = |t: &&&Tab| search.split_whitespace().all(|w| t.name.to_lowercase().contains(w));
-        self.selected = found.iter().find(named).or(found.first()).map(|t| t.id.clone());
+        self.selected = found.iter().find(named).or(found.first()).map(|t| t.number);
         self.refused = None;
     }
 
     pub fn step(&mut self, tabs: &[Tab], by: isize) {
         let found = self.found(tabs);
         let to = self.position(&found).saturating_add_signed(by).min(found.len().saturating_sub(1));
-        self.selected = found.get(to).map(|t| t.id.clone());
+        self.selected = found.get(to).map(|t| t.number);
         self.refused = None;
     }
 
@@ -209,7 +210,7 @@ impl List {
         t: &Theme,
         (width, height): (usize, usize),
         tabs: &[Tab],
-        shown: Option<&TabId>,
+        shown: Option<u64>,
         notice: Option<&str>,
         buttons: &mut Vec<Button>,
     ) {
@@ -228,16 +229,11 @@ impl List {
         l.end("0");
 
         // Headings only when there's more than one window to tell apart.
-        let group = |t: &Tab| (t.id.owner.clone(), t.window);
-        let many = tabs.windows(2).any(|w| group(&w[0]) != group(&w[1]));
+        let many = tabs.windows(2).any(|w| w[0].window != w[1].window);
         let mut lines: Vec<Result<(usize, &Tab), String>> = Vec::new();
         for (i, tab) in found.iter().enumerate() {
-            if many && (i == 0 || group(found[i - 1]) != group(tab)) {
-                let window = tab.window_name.clone().unwrap_or(format!("Window {}", tab.window));
-                lines.push(Err(match &tab.id.owner {
-                    Some(o) => format!("{o}: {window}"),
-                    None => window,
-                }));
+            if many && (i == 0 || found[i - 1].window != tab.window) {
+                lines.push(Err(tab.window_name.clone().unwrap_or(format!("Window {}", tab.window))));
             }
             lines.push(Ok((i, tab)));
         }
@@ -256,7 +252,7 @@ impl List {
                     let selected = *i == at;
                     let (main, hint) =
                         if selected { (&t.selected[..], &t.selected_hint[..]) } else { ("0", &t.faint[..]) };
-                    l.put(main, if shown == Some(&tab.id) { " • " } else { "   " });
+                    l.put(main, if shown == Some(tab.number) { " • " } else { "   " });
                     l.put(main, &"  ".repeat(tab.depth.min(6)));
                     l.cell(&format!("{main};1"), &tab.name, names);
                     let doing = match (&tab.running[..], tab.busy, tab.unread) {
@@ -271,7 +267,7 @@ impl List {
                         l.cell(hint, &tab.folder, width);
                     }
                     l.end(main);
-                    buttons.push((y + 2, 0..width, Action::Open(tab.id.clone())));
+                    buttons.push((y + 2, 0..width, Action::Open(tab.number)));
                 }
                 Some(Err(heading)) => {
                     l.put(&t.faint, &format!(" {heading}"));
@@ -341,19 +337,19 @@ mod tests {
                 bar(&mut out, &Theme::new(None), (width, 0), Some(&tabs[0]), None, 0, keys, &mut buttons);
                 assert_eq!(shown(&out)[0].width(), width, "{:?}", shown(&out));
             }
-            let mut list = List { selected: Some(tabs[20].id.clone()), ..Default::default() };
+            let mut list = List { selected: Some(tabs[20].number), ..Default::default() };
             let (mut out, mut buttons) = (String::new(), Vec::new());
             list.draw(&mut out, &Theme::new(None), (width, 12), &tabs, None, None, &mut buttons);
             let lines = shown(&out);
             assert!(lines[..12].iter().all(|l| l.width() == width), "{lines:#?}");
-            assert!(buttons.iter().any(|b| b.2 == Action::Open(tabs[20].id.clone())), "the selected tab is in view");
+            assert!(buttons.iter().any(|b| b.2 == Action::Open(tabs[20].number)), "the selected tab is in view");
         }
     }
 
     #[test]
     fn moving_stays_in_the_list_and_searching_keeps_a_selection() {
         let tabs = vec![tab(1, "one"), tab(2, "two"), tab(3, "three")];
-        let mut l = List { selected: Some(tabs[1].id.clone()), ..Default::default() };
+        let mut l = List { selected: Some(tabs[1].number), ..Default::default() };
         l.step(&tabs, 9);
         assert_eq!(l.current(&tabs).unwrap().name, "three");
         l.step(&tabs, -9);

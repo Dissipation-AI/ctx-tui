@@ -192,6 +192,16 @@ fn switching_opening_searching_and_closing() {
     t.click("›");
     t.sees("Dev server  sleep 321");
 
+    // Terminals without those keys: ctrl-], then < or > or an arrow.
+    t.press("ctrl-]");
+    t.sees("Search");
+    t.type_in("<");
+    t.draws("first-42");
+    t.press("ctrl-]");
+    t.sees("Search");
+    t.press("right");
+    t.sees("Dev server  sleep 321");
+
     // The list: by search, and by clicking.
     t.click("Tabs");
     t.sees("Search");
