@@ -1,5 +1,6 @@
 //! The terminal ctx-tui runs in: its modes, and what it says about itself.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
 use ctx_protocol::{CursorShape, Look};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -9,6 +10,8 @@ pub struct Term {
     pub kitty: bool,
     /// Its colours, when it says: tabs are drawn with them.
     pub look: Option<Look>,
+    /// What was typed before it had answered, such as while ssh was still connecting.
+    pub early: Vec<KeyEvent>,
 }
 
 /// Alternate screen, no wrapping, mouse buttons and wheel (SGR), bracketed paste, focus.
@@ -36,7 +39,7 @@ impl Term {
             leave(kitty);
             hook(p);
         }));
-        Ok(Term { kitty, look: look(&answers) })
+        Ok(Term { kitty, look: look(&answers), early: typed(&answers) })
     }
 }
 
@@ -88,6 +91,33 @@ fn find<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     })
 }
 
+/// The keys among the answers. Ones that are sequences themselves (arrows) are dropped with the answers.
+fn typed(answers: &str) -> Vec<KeyEvent> {
+    let (mut keys, mut chars) = (Vec::new(), answers.chars());
+    while let Some(c) = chars.next() {
+        let (code, mods) = match c {
+            '\x1b' => {
+                match chars.next() {
+                    Some('[') => drop(chars.find(|c| ('@'..='~').contains(c))),
+                    // Ends with BEL or ESC \.
+                    Some(']') if chars.find(|c| matches!(c, '\x07' | '\x1b')) == Some('\x1b') => drop(chars.next()),
+                    Some('O') => drop(chars.next()),
+                    _ => {}
+                }
+                continue;
+            }
+            '\r' | '\n' => (KeyCode::Enter, Mods::NONE),
+            '\t' => (KeyCode::Tab, Mods::NONE),
+            '\x7f' => (KeyCode::Backspace, Mods::NONE),
+            '\x01'..='\x1a' => (KeyCode::Char((c as u8 - 1 + b'a') as char), Mods::CONTROL),
+            c if c.is_control() => continue,
+            c => (KeyCode::Char(c), Mods::NONE),
+        };
+        keys.push(KeyEvent::new(code, mods));
+    }
+    keys
+}
+
 /// `rgb:ffff/8080/00` → its colour.
 fn color(s: &str, which: &str) -> Option<[u8; 3]> {
     let at = s.find(&format!("\x1b]{which};rgb:"))? + which.len() + 7;
@@ -129,5 +159,14 @@ mod tests {
         assert_eq!(find(a, "\x1b[?", "u"), Some("0"));
         assert_eq!(find(a, "\x1b[?", "c"), Some("62;22"));
         assert!(look("\x1b[?1;2c").is_none());
+    }
+
+    #[test]
+    fn whats_typed_among_the_answers_is_kept() {
+        let a = "ls\n\x1b]10;rgb:ff/ff/ff\x1b\\é\x1b]4;1;rgb:ff/00/00\x07\x1b[A\x03\x1b[?0u\x1b[?62;22cx\x1b]11;rg";
+        let key = |c| KeyEvent::new(c, Mods::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), Mods::CONTROL);
+        let c = |c| key(KeyCode::Char(c));
+        assert_eq!(typed(a), [c('l'), c('s'), key(KeyCode::Enter), c('é'), ctrl_c, c('x')]);
     }
 }

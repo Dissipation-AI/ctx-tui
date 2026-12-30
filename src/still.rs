@@ -70,6 +70,10 @@ impl Still {
         self.asked = Some(request);
     }
 
+    pub fn waiting(&self) -> bool {
+        self.asked.is_some()
+    }
+
     pub fn arrived(&mut self, request: u64, h: HistoryLines, width: usize) -> bool {
         if self.asked != Some(request) {
             return false;
