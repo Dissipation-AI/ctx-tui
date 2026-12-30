@@ -1,8 +1,9 @@
 //! The `ctx` command. Everything a button or key does is a `ctx` sentence, run here; only the
-//! current tab's screen and keys go over the socket (`conn.rs`).
+//! current tab's screen and keys go through `ctx view` (`view.rs`).
 
-use ctx_protocol::TabInfo;
+use crate::view::{TabInfo, TabList};
 use serde::Deserialize;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -38,24 +39,9 @@ impl Tab {
     }
 }
 
-// The part of `ctx list tabs as json` that's used (ctx's docs/output.md).
-#[derive(Deserialize)]
-struct ListJson {
-    windows: Vec<WindowJson>,
-}
-#[derive(Deserialize)]
-struct WindowJson {
-    number: u64,
-    name: Option<String>,
-    tabs: Vec<TabInfo>,
-}
 #[derive(Deserialize)]
 struct OpenedJson {
     tab: Option<u64>,
-}
-#[derive(Deserialize)]
-struct StatusJson {
-    socket: String,
 }
 
 /// A program's text can hold anything, escape sequences too: only what can be shown stays.
@@ -92,8 +78,7 @@ pub fn tab_from(t: &TabInfo, window_name: Option<&str>, depth: usize) -> Tab {
 }
 
 fn parse_tabs(json: &str) -> Result<Vec<Tab>, String> {
-    let list: ListJson =
-        serde_json::from_str(json).map_err(|e| format!("ctx's list of tabs didn't make sense: {e}"))?;
+    let list: TabList = serde_json::from_str(json).map_err(|e| format!("ctx's list of tabs didn't make sense: {e}"))?;
     // Not the tab this runs in: it would be showing itself.
     let own: Option<u64> = std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok());
     let mut out: Vec<Tab> = Vec::new();
@@ -113,12 +98,31 @@ fn parse_tabs(json: &str) -> Result<Vec<Tab>, String> {
     Ok(out)
 }
 
+/// The `ctx` to run: `CTX_BIN`, else the one installed with this, else the one on the PATH.
+pub fn program() -> PathBuf {
+    if let Some(p) = std::env::var_os("CTX_BIN").filter(|p| !p.is_empty()) {
+        return p.into();
+    }
+    let beside = std::env::current_exe().ok().map(|p| p.with_file_name("ctx")).filter(|p| p.is_file());
+    beside.unwrap_or_else(|| "ctx".into())
+}
+
+pub fn no_ctx(program: &Path, e: &std::io::Error) -> String {
+    let p = program.display();
+    format!("Couldn't run {p}: {e}. ctx-tui needs ctx: https://github.com/Dissipation-AI/ctx")
+}
+
+/// Which ctx this works with, as `ctx --version` has it: `(ctx 90c74a4349a6, protocol 15)`.
+pub fn version() -> Option<String> {
+    let o = Command::new(program()).arg("--version").stdin(Stdio::null()).output().ok()?;
+    let said = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    said.find(" (ctx ").map(|at| said[at + 1..].to_string())
+}
+
 /// Run one sentence; what it printed, or the reason it gives for not doing it.
 fn ctx(words: &[String]) -> Result<String, String> {
-    let program = std::env::var("CTX_BIN").unwrap_or_else(|_| "ctx".into());
-    let out = Command::new(&program).args(words).stdin(Stdio::null()).output().map_err(|e| {
-        format!("Couldn't run {program}: {e}. ctx-tui needs ctx: https://github.com/Dissipation-AI/ctx")
-    })?;
+    let program = program();
+    let out = Command::new(&program).args(words).stdin(Stdio::null()).output().map_err(|e| no_ctx(&program, &e))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -133,13 +137,6 @@ fn sentence(words: &[&str]) -> Vec<String> {
 
 pub fn list_tabs() -> Result<Vec<Tab>, String> {
     parse_tabs(&ctx(&sentence(&["list", "tabs", "as", "json"]))?)
-}
-
-/// Where the server listens. (Asking starts it if it isn't running.)
-pub fn socket() -> Result<String, String> {
-    let s: StatusJson =
-        serde_json::from_str(&ctx(&sentence(&["status", "as", "json"]))?).map_err(|e| format!("ctx status: {e}"))?;
-    Ok(s.socket)
 }
 
 fn open_words(beside: Option<&Tab>, name: Option<&str>) -> Vec<String> {

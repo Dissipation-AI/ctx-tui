@@ -1,7 +1,7 @@
 //! What ctx-tui draws itself: the bar under a tab, and the list of tabs.
 
 use crate::ctx::Tab;
-use ctx_protocol::Look;
+use crate::view::Look;
 use std::fmt::Write;
 use std::ops::Range;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};

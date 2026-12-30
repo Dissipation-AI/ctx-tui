@@ -1,20 +1,20 @@
 //! Rows of styled text: written to the terminal, wrapped, and copied. Which columns a character
 //! takes is what the server says, never what this terminal might think.
 
-use ctx_protocol::{CellStyle, StyledRun};
+use crate::view::{Run, Style};
 use std::fmt::Write;
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
-    pub runs: Vec<StyledRun>,
+    pub runs: Vec<Run>,
     /// It goes on in the next row (copying joins them).
     pub wraps: bool,
 }
 
 /// A run's cells: text and width in columns.
-fn cells(run: &StyledRun) -> impl Iterator<Item = (&str, usize)> {
-    let wide = if run.style.flags & 256 != 0 { 2 } else { 1 };
+fn cells(run: &Run) -> impl Iterator<Item = (&str, usize)> {
+    let wide = if run.style.wide { 2 } else { 1 };
     let listed = run.cells.iter().enumerate().map(|(i, [start, width])| {
         let end = run.cells.get(i + 1).map_or(run.text.len(), |c| c[0] as usize);
         (run.text.get(*start as usize..end).unwrap_or("?"), (*width).clamp(1, 2) as usize)
@@ -24,18 +24,18 @@ fn cells(run: &StyledRun) -> impl Iterator<Item = (&str, usize)> {
     a.into_iter().flatten().chain(b.into_iter().flatten())
 }
 
-fn sgr(out: &mut String, s: &CellStyle, selected: bool) {
+fn sgr(out: &mut String, s: &Style, selected: bool) {
     out.push_str("\x1b[0");
-    let inverse = (s.flags & 16 != 0) != selected;
+    let inverse = s.inverse != selected;
     for (on, code) in [
-        (s.flags & 1 != 0, 1),
-        (s.flags & 4 != 0, 2),
-        (s.flags & 2 != 0, 3),
-        (s.flags & 8 != 0, 4),
-        (s.flags & 128 != 0, 5),
+        (s.bold, 1),
+        (s.faint, 2),
+        (s.italic, 3),
+        (s.underline, 4),
+        (s.blink, 5),
         (inverse, 7),
-        (s.flags & 64 != 0, 8),
-        (s.flags & 32 != 0, 9),
+        (s.invisible, 8),
+        (s.strikethrough, 9),
     ] {
         if on {
             let _ = write!(out, ";{code}");
@@ -87,12 +87,12 @@ pub fn draw(out: &mut String, y: usize, width: usize, row: &Row, selected: Range
 }
 
 /// A line of scrollback, wrapped to `width`.
-pub fn wrap(runs: &[StyledRun], width: usize) -> Vec<Row> {
+pub fn wrap(runs: &[Run], width: usize) -> Vec<Row> {
     let width = width.max(2);
     let mut rows = vec![Row::default()];
     let mut col = 0;
     for run in runs {
-        let fresh = || StyledRun { text: String::new(), style: run.style, cells: Vec::new() };
+        let fresh = || Run { text: String::new(), style: run.style, cells: Vec::new() };
         let mut part = fresh();
         for (text, w) in cells(run) {
             if col + w > width {
@@ -131,7 +131,7 @@ pub mod tests {
     use super::*;
 
     pub fn row(text: &str) -> Row {
-        Row { runs: vec![StyledRun { text: text.into(), ..Default::default() }], wraps: false }
+        Row { runs: vec![Run { text: text.into(), ..Default::default() }], wraps: false }
     }
 
     #[test]
@@ -146,8 +146,7 @@ pub mod tests {
 
     #[test]
     fn wide_text_wraps_whole_and_is_placed_by_column() {
-        let run =
-            StyledRun { text: "a漢字b".into(), cells: vec![[0, 1], [1, 2], [4, 2], [7, 1]], ..Default::default() };
+        let run = Run { text: "a漢字b".into(), cells: vec![[0, 1], [1, 2], [4, 2], [7, 1]], ..Default::default() };
         let rows = wrap(std::slice::from_ref(&run), 4);
         assert_eq!(rows.len(), 2);
         assert_eq!((text(&rows[0], 0..9), text(&rows[1], 0..9)), ("a漢".into(), "字b".into()));
@@ -160,7 +159,7 @@ pub mod tests {
 
     #[test]
     fn bad_cells_from_a_server_do_no_harm() {
-        let run = StyledRun { text: "漢".into(), cells: vec![[1, 9], [900, 0]], ..Default::default() };
+        let run = Run { text: "漢".into(), cells: vec![[1, 9], [900, 0]], ..Default::default() };
         let mut out = String::new();
         draw(&mut out, 0, 9, &Row { runs: vec![run], wraps: false }, 0..0);
         assert!(out.contains('?'));

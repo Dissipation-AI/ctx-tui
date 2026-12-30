@@ -2,20 +2,18 @@
 //! of buttons under it; a list switches between tabs. There's nothing to attach to or detach from:
 //! the tabs are the ctx server's, and this shows them.
 
-mod conn;
 mod ctx;
 mod keys;
 mod rows;
 mod still;
 mod term;
 mod ui;
+mod view;
 
-use conn::Conn;
 use crossterm::event::{
     self, Event as Input, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ctx::Tab;
-use ctx_protocol::*;
 use rows::Row;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -23,12 +21,13 @@ use std::time::{Duration, Instant};
 use still::Still;
 use term::Term;
 use ui::{Action, List, Theme};
+use view::{Answer, Input as Typed, Reply, Said, ScreenUpdate, View};
 
 pub enum Event {
     Input(Input),
     /// The terminal is gone, or it's told to end.
     Hangup,
-    Server(u64, StreamOut),
+    Server(u64, Said),
     Down(u64, String),
     /// What `ctx list tabs` said, and what it was asked for.
     Tabs(For, Result<Vec<Tab>, String>),
@@ -77,10 +76,12 @@ struct App {
     theme: Theme,
     events: SyncSender<Event>,
     size: (u16, u16),
-    socket: String,
-    conn: Option<Conn>,
+    /// The way to the server, until that goes away.
+    view: Option<View>,
     serial: u64,
     shown: Option<u64>,
+    /// The request that showed it, until a list of tabs has it: earlier lists may still come.
+    showing: Option<u64>,
     screen: Screen,
     still: Option<Still>,
     press: Option<Press>,
@@ -138,27 +139,29 @@ impl App {
     fn show(&mut self, tab: u64) {
         self.list = None;
         self.all = true;
-        if self.shown == Some(tab) && self.conn.is_some() {
+        if self.shown == Some(tab) && self.view.is_some() {
             return;
         }
         self.still = None;
         self.press = None;
-        self.serial += 1;
-        self.conn = None;
         self.screen = Screen::default();
-        let look = self.term.look.as_ref();
-        match Conn::open(tab, &self.socket, self.serial, look, self.tab_size(), &self.events) {
-            Ok(c) => {
-                self.conn = Some(c);
-                remember(tab);
-                self.shown = Some(tab);
-            }
-            Err(e) => {
-                self.shown = None;
-                self.say(e);
-                self.open_list();
+        if self.view.is_none() {
+            self.serial += 1;
+            match View::open(self.serial, &self.events) {
+                Ok(v) => self.view = Some(v),
+                Err(e) => {
+                    self.shown = None;
+                    self.say(e);
+                    return self.open_list();
+                }
             }
         }
+        let size = self.tab_size();
+        if let Some(v) = &mut self.view {
+            self.showing = Some(v.show(tab, self.term.look.as_ref(), size));
+        }
+        remember(tab);
+        self.shown = Some(tab);
     }
 
     fn open_list(&mut self) {
@@ -168,10 +171,14 @@ impl App {
         self.list_tabs(For::List);
     }
 
+    /// The tab shown isn't in the server's list.
+    fn ended(&mut self) {
+        let name = self.info().map(|t| t.name.clone()).unwrap_or("The tab".into());
+        self.gone(format!("{name} ended."));
+    }
+
     fn gone(&mut self, why: String) {
-        self.conn = None;
         self.shown = None;
-        self.serial += 1;
         self.list_tabs(For::Gone(why));
     }
 
@@ -226,7 +233,12 @@ impl App {
             Event::Input(i) => self.on_input(i),
             Event::Hangup => self.leave = Some(Ok(())),
             Event::Server(serial, m) if serial == self.serial => self.on_server(m),
-            Event::Down(serial, why) if serial == self.serial && self.conn.is_some() => self.gone(why),
+            Event::Down(serial, why) if serial == self.serial => {
+                self.view = None;
+                if self.shown.is_some() {
+                    self.gone(why);
+                }
+            }
             Event::Server(..) | Event::Down(..) => {}
             Event::Tabs(why, r) => self.on_tabs(why, r),
             Event::Opened(Ok(id)) => {
@@ -318,22 +330,32 @@ impl App {
         }
     }
 
-    fn on_server(&mut self, m: StreamOut) {
-        let Some(conn) = &mut self.conn else { return };
+    fn on_server(&mut self, m: Said) {
         match m {
-            StreamOut::Screen(u) if u.tab == conn.tab => self.on_screen(u),
-            StreamOut::Reply { id, response: Response::Ok(Output::History(h)) } => {
+            // `ctx show`: whoever asked wants this tab looked at. (Not another account's, whose
+            // places are above 32 bits.)
+            Said::Show(tab) if tab >> 32 == 0 => return self.show(tab),
+            _ => {}
+        }
+        let Some(shown) = self.shown else { return };
+        match m {
+            Said::Screen(u) if u.tab == shown => self.on_screen(u),
+            Said::Reply(Reply { id, .. }) if id.is_some() && id == self.showing => self.ended(),
+            Said::Reply(Reply { id: Some(id), ok: Some(Answer::Lines(h)) }) => {
                 let width = self.size.0 as usize;
                 if self.still.as_mut().is_some_and(|s| s.arrived(id, h, width)) {
                     self.scroll(0);
                 }
             }
-            StreamOut::TabsChanged(list) => {
+            Said::Tabs(list) => {
                 let own = list.windows.iter().flat_map(|w| w.tabs.iter().map(move |t| (w, t)));
-                let Some((w, t)) = own.into_iter().find(|(_, t)| t.number == conn.tab) else {
-                    let name = self.info().map(|t| t.name.clone()).unwrap_or("The tab".into());
-                    return self.gone(format!("{name} ended."));
+                let Some((w, t)) = own.into_iter().find(|(_, t)| t.number == shown) else {
+                    if self.showing.is_none() {
+                        self.ended();
+                    }
+                    return;
                 };
+                self.showing = None;
                 let mut new = ctx::tab_from(t, w.name.as_deref(), 0);
                 new.window = w.number;
                 match self.tabs.iter_mut().find(|t| t.number == new.number) {
@@ -348,20 +370,8 @@ impl App {
                     }
                 }
             }
-            // `ctx show`: whoever asked wants this tab looked at. (Not another account's.)
-            StreamOut::Show { tab } if peer::split(tab).0.is_none() => self.show(tab),
             // Programs may set the clipboard: the one of the terminal this runs in.
-            StreamOut::Clipboard { tab, text } if tab == conn.tab => copy(&text),
-            StreamOut::Hand { id, what } => {
-                let result = match what {
-                    Handed::Clipboard(text) => {
-                        copy(&text);
-                        Ok("Sent it to the clipboard of the person's terminal.".into())
-                    }
-                    _ => Err("The person is in a terminal (ctx-tui), where nothing can be opened: print it.".into()),
-                };
-                conn.handed(id, result);
-            }
+            Said::Clipboard(c) if c.tab == shown => copy(&c.text),
             _ => {}
         }
     }
@@ -380,10 +390,10 @@ impl App {
         self.all |= s.columns != u.columns;
         s.columns = u.columns;
         s.cursor = u.cursor.filter(|_| u.cursor_visible);
-        s.shape = match u.cursor_shape {
-            CursorShape::Block | CursorShape::Hollow => 2,
-            CursorShape::Underline => 4,
-            CursorShape::Bar => 6,
+        s.shape = match &u.cursor_shape[..] {
+            "underline" => 4,
+            "bar" => 6,
+            _ => 2,
         } - u.cursor_blink as u8;
         s.mouse = u.mouse_tracking;
         s.full_screen = u.full_screen;
@@ -397,7 +407,7 @@ impl App {
                 self.still = None;
                 self.all = true;
                 let size = self.tab_size();
-                if let Some(c) = &mut self.conn {
+                if let Some(c) = &mut self.view {
                     c.resize(size);
                 }
             }
@@ -410,21 +420,21 @@ impl App {
                     l.searched(&self.tabs);
                     self.all = true;
                 }
-                None => self.type_in(AppInput::Paste(p)),
+                None => self.type_in(Typed::Paste(p)),
             },
-            Input::FocusGained => self.pass(AppInput::Focus(true)),
-            Input::FocusLost => self.pass(AppInput::Focus(false)),
+            Input::FocusGained => self.pass(Typed::Focus(true)),
+            Input::FocusLost => self.pass(Typed::Focus(false)),
         }
     }
 
-    fn pass(&mut self, input: AppInput) {
-        if let Some(c) = &mut self.conn {
+    fn pass(&mut self, input: Typed) {
+        if let Some(c) = &mut self.view {
             c.input(input);
         }
     }
 
     /// Something typed: it goes to the tab as it is now, so out of the scrollback first.
-    fn type_in(&mut self, input: AppInput) {
+    fn type_in(&mut self, input: Typed) {
         if self.still.take().is_some() {
             self.all = true;
         }
@@ -432,7 +442,7 @@ impl App {
         // size: that of whoever types.
         let size = self.tab_size();
         if (self.screen.columns, self.screen.lines.len() as u16) != size
-            && let Some(c) = &mut self.conn
+            && let Some(c) = &mut self.view
         {
             c.resize(size);
         }
@@ -462,7 +472,7 @@ impl App {
         if keys::own(&k, self.term.kitty) == Some(keys::Own::Tabs) {
             if self.shown.is_some() {
                 self.act(Action::Back);
-                self.type_in(AppInput::Text("\x1d".into()));
+                self.type_in(Typed::Text("\x1d".into()));
             }
             return;
         }
@@ -551,7 +561,7 @@ impl App {
             };
             if let Some(mut i) = keys::mouse(&m) {
                 i.row = y as u16;
-                self.pass(AppInput::Mouse(i));
+                self.pass(Typed::Mouse(i));
             }
             return;
         }
@@ -560,7 +570,7 @@ impl App {
                 // What terminals do for full-screen programs that don't use the mouse (less, man).
                 let key = if wheel > 0 { "up" } else { "down" };
                 for _ in 0..3 {
-                    self.pass(AppInput::Key { key: key.into(), text: None });
+                    self.pass(Typed::Key(key.into()));
                 }
             }
             _ if wheel != 0 => self.scroll(wheel),
@@ -598,8 +608,8 @@ impl App {
     fn scroll(&mut self, up: isize) {
         let still = self.still.get_or_insert_with(|| still_of(&self.screen));
         still.scroll(up);
-        if let (Some((from, count)), Some(c)) = (still.need(), &mut self.conn) {
-            let id = c.request(Request::History { tab: c.tab, from: Some(from), count });
+        if let (Some((from, count)), Some(c)) = (still.need(), &mut self.view) {
+            let id = c.history(from, count);
             still.asked(id);
         }
         // Back at the bottom, or there's nothing above: live again.
@@ -765,11 +775,11 @@ an ssh login starts: https://github.com/Dissipation-AI/ctx-tui#at-login";
 
 fn start(name: Option<String>) -> Result<(), String> {
     // Before the screen changes, so that what's wrong with ctx is said in plain sight.
-    let socket = ctx::socket()?;
+    let (tx, rx) = sync_channel(256);
+    let view = View::open(0, &tx)?;
     let mut term = Term::enter().map_err(|e| format!("ctx-tui needs a terminal: {e}"))?;
     let kitty = term.kitty;
     let early = std::mem::take(&mut term.early);
-    let (tx, rx) = sync_channel(256);
     hear_signals(tx.clone());
     let keys = tx.clone();
     std::thread::spawn(move || {
@@ -786,10 +796,10 @@ fn start(name: Option<String>) -> Result<(), String> {
         term,
         events: tx,
         size: (w.max(1), h.max(2)),
-        socket,
-        conn: None,
+        view: Some(view),
         serial: 0,
         shown: None,
+        showing: None,
         screen: Screen::default(),
         still: None,
         press: None,
@@ -820,7 +830,8 @@ fn main() {
         ["--version" | "version"] => {
             // As every piece of ctx says it, for `ctx update` and `ctx status`.
             let me = concat!(env!("CARGO_PKG_VERSION"), "+", env!("CTX_TUI_COMMIT"));
-            return println!("ctx-tui {me} (ctx {COMMIT}, protocol {PROTOCOL_VERSION})");
+            let with = ctx::version().map(|v| format!(" {v}")).unwrap_or_default();
+            return println!("ctx-tui {me}{with}");
         }
         [] => None,
         [name] => Some(name.to_string()),

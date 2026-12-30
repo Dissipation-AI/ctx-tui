@@ -29,13 +29,14 @@ It shows your own account's tabs: the ones in the ctx server you're connected to
 
 ## Installing
 
-`sudo ctx update` installs it with the rest of ctx, all built from versions that work together, and on CTXOS it's in the ctx package. To build it by hand (Rust 1.99), check out ctx beside it, since the two have to speak the same protocol:
+`sudo ctx update` installs it with the rest of ctx, and on CTXOS it's in the ctx package. To build it by hand (Rust 1.99):
 
 ```sh
-git clone https://github.com/Dissipation-AI/ctx.git
 git clone https://github.com/Dissipation-AI/ctx-tui.git
 cd ctx-tui && cargo build --release      # target/release/ctx-tui
 ```
+
+It runs the `ctx` in its own folder, else the one on the PATH, or `CTX_BIN`. If there's none, or one too old for it, it says so.
 
 ### At login
 
@@ -52,7 +53,7 @@ scp, sftp and `ssh host command` are not affected. `ssh -t host bash` gets a she
 
 ## How it works
 
-Each button and key runs a `ctx` sentence: `ctx list tabs`, `ctx open tab in window 1 at ~/code/site`, `ctx close tab 4`. The tab's screen comes over the ctx server's socket as rows already drawn, as it does for CTX.app, and keys go back by name. The server is the terminal emulator, so ctx-tui doesn't contain one, which keeps it to about 3 MB of memory.
+Each button and key runs a `ctx` sentence: `ctx list tabs`, `ctx open tab in window 1 at ~/code/site`, `ctx close tab 4`. The tab's screen comes from one `ctx view as json`, which writes a line of JSON with the rows that changed, already drawn, and reads the keys by name ([the format](https://github.com/Dissipation-AI/ctx/blob/main/docs/view.md)). ctx's server is the terminal emulator, so ctx-tui doesn't contain one, nor any other part of ctx.
 
 It is Rust, with crossterm for reading keys and no UI framework: the server decides how wide each character is, and a framework would decide again.
 
@@ -60,4 +61,4 @@ It is Rust, with crossterm for reading keys and no UI framework: the server deci
 cargo test      # also runs ctx-tui inside one throwaway ctx server, showing the tabs of another
 ```
 
-The end-to-end tests need `ctx` on the PATH, or `CTX_BIN`. When ctx's protocol changes, a rebuild beside the new ctx brings this up to it, which `ctx update` does.
+The end-to-end tests need a `ctx` that has `ctx view`: on the PATH, or `CTX_BIN`.
