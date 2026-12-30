@@ -3,7 +3,7 @@
 //! keep their places as older lines are fetched above.
 
 use crate::rows::{self, Row};
-use ctx_protocol::HistoryLines;
+use crate::view::HistoryLines;
 use std::ops::Range;
 
 /// Lines of scrollback asked for at a time.
@@ -129,14 +129,11 @@ impl Still {
 mod tests {
     use super::*;
     use crate::rows::tests::row;
-    use ctx_protocol::{HistoryLine, StyledRun};
+    use crate::view::{HistoryLine, Run};
 
     fn lines(first: u64, from: u64, texts: &[&str]) -> HistoryLines {
-        let line = |t: &&str| HistoryLine {
-            runs: vec![StyledRun { text: t.to_string(), ..Default::default() }],
-            event: false,
-        };
-        HistoryLines { tab: 1, first, end: 99, from, lines: texts.iter().map(line).collect() }
+        let line = |t: &&str| HistoryLine { runs: vec![Run { text: t.to_string(), ..Default::default() }] };
+        HistoryLines { first, from, lines: texts.iter().map(line).collect() }
     }
 
     #[test]

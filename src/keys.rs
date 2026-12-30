@@ -1,8 +1,8 @@
 //! Keys, as `ctx press` names them. The server encodes them for whatever the tab's program asked
 //! for, so nothing here depends on the program.
 
+use crate::view::{Input, Mouse};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods, MouseButton, MouseEvent, MouseEventKind};
-use ctx_protocol::{AppInput, MouseAction, MouseInput};
 
 /// The keys that are ctx-tui's. Every other one is the program's.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -44,16 +44,16 @@ pub fn own(k: &KeyEvent, kitty: bool) -> Option<Own> {
     }
 }
 
-pub fn input(k: &KeyEvent, kitty: bool) -> Option<AppInput> {
+pub fn input(k: &KeyEvent, kitty: bool) -> Option<Input> {
     if let Some(b) = control_byte(k, kitty) {
-        return Some(AppInput::Text((b as char).to_string()));
+        return Some(Input::Text((b as char).to_string()));
     }
     let m = k.modifiers;
     let mut shift = m.contains(Mods::SHIFT);
     let name = match k.code {
         KeyCode::Char(c) => {
             if !m.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
-                return Some(AppInput::Text(c.to_string()));
+                return Some(Input::Text(c.to_string()));
             }
             if c.is_uppercase() {
                 shift = true;
@@ -97,26 +97,26 @@ pub fn input(k: &KeyEvent, kitty: bool) -> Option<AppInput> {
         }
     }
     key.push_str(&name);
-    Some(AppInput::Key { key, text: None })
+    Some(Input::Key(key))
 }
 
-pub fn mouse(e: &MouseEvent) -> Option<MouseInput> {
+pub fn mouse(e: &MouseEvent) -> Option<Mouse> {
     let n = |b: MouseButton| match b {
         MouseButton::Left => 1,
         MouseButton::Right => 2,
         MouseButton::Middle => 3,
     };
     let (action, button) = match e.kind {
-        MouseEventKind::Down(b) => (MouseAction::Press, n(b)),
-        MouseEventKind::Up(b) => (MouseAction::Release, n(b)),
-        MouseEventKind::Drag(b) => (MouseAction::Motion, n(b)),
-        MouseEventKind::Moved => (MouseAction::Motion, 0),
-        MouseEventKind::ScrollUp => (MouseAction::Press, 4),
-        MouseEventKind::ScrollDown => (MouseAction::Press, 5),
+        MouseEventKind::Down(b) => ("press", n(b)),
+        MouseEventKind::Up(b) => ("release", n(b)),
+        MouseEventKind::Drag(b) => ("motion", n(b)),
+        MouseEventKind::Moved => ("motion", 0),
+        MouseEventKind::ScrollUp => ("press", 4),
+        MouseEventKind::ScrollDown => ("press", 5),
         _ => return None,
     };
     let has = |m| e.modifiers.contains(m);
-    Some(MouseInput {
+    Some(Mouse {
         action,
         button,
         column: e.column,
@@ -136,7 +136,7 @@ mod tests {
     }
     fn named(c: KeyCode, m: Mods) -> String {
         match input(&k(c, m), true) {
-            Some(AppInput::Key { key, .. }) => key,
+            Some(Input::Key(key)) => key,
             other => format!("{other:?}"),
         }
     }
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(named(KeyCode::Enter, Mods::SHIFT), "shift-enter");
         assert_eq!(named(KeyCode::BackTab, Mods::SHIFT), "shift-tab");
         assert_eq!(named(KeyCode::Left, Mods::CONTROL | Mods::ALT), "ctrl-alt-left");
-        assert_eq!(input(&k(KeyCode::Char('É'), Mods::SHIFT), true), Some(AppInput::Text("É".into())));
-        assert_eq!(input(&k(KeyCode::Char('7'), Mods::CONTROL), false), Some(AppInput::Text("\x1f".into())));
+        assert_eq!(input(&k(KeyCode::Char('É'), Mods::SHIFT), true), Some(Input::Text("É".into())));
+        assert_eq!(input(&k(KeyCode::Char('7'), Mods::CONTROL), false), Some(Input::Text("\x1f".into())));
     }
 }

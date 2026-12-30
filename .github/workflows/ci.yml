@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
   ZIG_VERSION: 0.16.0
 
-# `ctx update` installs the newest main commit whose run of this workflow passed, built against the
-# newest ctx that passed its own, so that's the ctx these jobs build against.
+# ctx-tui builds by itself. `ctx update` installs the newest main commit whose run of this workflow
+# passed, with the newest ctx that passed its own, so that's the ctx these jobs run it with.
 jobs:
   check:
     strategy:
@@ -23,15 +23,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: ctx-tui
 
       - name: The newest ctx that passed its checks
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(gh api 'repos/Dissipation-AI/ctx/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1' --jq '.workflow_runs[0].head_sha')
-          git clone -q https://github.com/Dissipation-AI/ctx.git && git -C ctx checkout -q "$sha"
+          git clone -q https://github.com/Dissipation-AI/ctx.git "$RUNNER_TEMP/side/ctx"
+          git -C "$RUNNER_TEMP/side/ctx" checkout -q "$sha"
 
       - name: Zig, which ctx needs
         run: |
@@ -46,35 +45,31 @@ jobs:
           zsh -c 'autoload -Uz compaudit; compaudit' | xargs -r sudo chmod g-w,o-w
 
       - name: Rust toolchain
-        working-directory: ctx-tui
         run: rustup show active-toolchain || rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            ctx-tui
-            ctx
+            .
+            ${{ runner.temp }}/side/ctx
 
       - name: Format and lint
-        working-directory: ctx-tui
         run: cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings
 
       - name: ctx
-        working-directory: ctx
+        working-directory: ${{ runner.temp }}/side/ctx
         run: cargo build --bin ctx --bin ctx-launch
 
       - name: Tests
-        working-directory: ctx-tui
-        run: CTX_BIN=$PWD/../ctx/target/debug/ctx cargo test
+        run: CTX_BIN=$RUNNER_TEMP/side/ctx/target/debug/ctx cargo test
 
       - name: Release build
-        working-directory: ctx-tui
         run: cargo build --locked --release
 
       - uses: actions/upload-artifact@v4
         with:
           name: ctx-tui-${{ matrix.zig }}
-          path: ctx-tui/target/release/ctx-tui
+          path: target/release/ctx-tui
 
   update:
     runs-on: macos-15
@@ -82,7 +77,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: ctx-tui
           fetch-depth: 0
 
       - name: The newest ctx that passed its checks
@@ -90,7 +84,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(gh api 'repos/Dissipation-AI/ctx/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1' --jq '.workflow_runs[0].head_sha')
-          git clone -q https://github.com/Dissipation-AI/ctx.git && git -C ctx checkout -q "$sha"
+          git clone -q https://github.com/Dissipation-AI/ctx.git "$RUNNER_TEMP/side/ctx"
+          git -C "$RUNNER_TEMP/side/ctx" checkout -q "$sha"
 
       - name: Install Zig (on PATH, as `ctx update` builds from a login shell)
         run: |
@@ -99,17 +94,17 @@ jobs:
           sudo ln -s "$RUNNER_TEMP/zig-aarch64-macos-${ZIG_VERSION}/zig" /usr/local/bin/zig
 
       - name: Rust toolchain
-        working-directory: ctx-tui
         run: rustup show active-toolchain || rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            ctx-tui
-            ctx
+            .
+            ${{ runner.temp }}/side/ctx
 
       - name: Update ctx and ctx-tui together (ctx/scripts/update-e2e.sh)
         run: |
           mkdir -p ~/.cargo
           printf '[profile.release]\nlto = false\ncodegen-units = 16\nopt-level = 1\n' >> ~/.cargo/config.toml
-          (cd ctx && cargo build --release && scripts/update-e2e.sh)
+          ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/side/ctx-tui"
+          cd "$RUNNER_TEMP/side/ctx" && cargo build --release && scripts/update-e2e.sh

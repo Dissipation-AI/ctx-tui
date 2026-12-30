@@ -1,7 +1,7 @@
 //! The terminal ctx-tui runs in: its modes, and what it says about itself.
 
+use crate::view::Look;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
-use ctx_protocol::{CursorShape, Look};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
@@ -130,20 +130,31 @@ fn color(s: &str, which: &str) -> Option<[u8; 3]> {
     Some([parts.next()??, parts.next()??, parts.next()??])
 }
 
+/// What a colour is when the terminal won't say: xterm's sixteen.
+const ANSI: [[u8; 3]; 16] = [
+    [0, 0, 0],
+    [153, 0, 0],
+    [0, 166, 0],
+    [153, 153, 0],
+    [0, 0, 178],
+    [178, 0, 178],
+    [0, 166, 178],
+    [191, 191, 191],
+    [102, 102, 102],
+    [229, 0, 0],
+    [0, 217, 0],
+    [229, 229, 0],
+    [0, 0, 255],
+    [229, 0, 229],
+    [0, 229, 229],
+    [229, 229, 229],
+];
+
 fn look(answers: &str) -> Option<Look> {
     let (foreground, background) = (color(answers, "10")?, color(answers, "11")?);
-    let palette =
-        (0..16).map(|i| color(answers, &format!("4;{i}")).unwrap_or(ctx_protocol::sgr::DEFAULT_ANSI[i])).collect();
+    let palette = (0..16).map(|i| color(answers, &format!("4;{i}")).unwrap_or(ANSI[i])).collect();
     let light = |c: [u8; 3]| c[0] as u32 * 3 + c[1] as u32 * 6 + c[2] as u32;
-    Some(Look {
-        palette,
-        foreground,
-        background,
-        cursor: foreground,
-        dark: light(background) < light(foreground),
-        cursor_shape: CursorShape::Block,
-        cursor_blink: false,
-    })
+    Some(Look { palette, foreground, background, dark: light(background) < light(foreground) })
 }
 
 #[cfg(test)]

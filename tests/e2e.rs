@@ -1,6 +1,6 @@
 //! ctx-tui in a real terminal against a real server. ctx is both: ctx-tui runs in a tab of one
 //! throwaway server and shows the tabs of another, so `ctx press` is its keyboard and `ctx read`
-//! is its screen. Needs an installed ctx (or `CTX_BIN`) of the protocol ctx-tui is built for.
+//! is its screen. Needs an installed ctx, or `CTX_BIN`.
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -340,4 +340,22 @@ fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
     t.press("q");
     t.enter("echo after-$((1+1))");
     t.draws("after-2");
+}
+
+/// What ctx-tui says, and that it fails, with this as its ctx.
+fn refuses(ctx: &str) -> String {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ctx-tui"));
+    c.env("CTX_BIN", ctx).env_remove("CTX_TAB").stdin(Stdio::null());
+    let o = c.output().unwrap();
+    assert!(!o.status.success());
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn it_says_so_when_ctx_is_missing_or_too_old() {
+    let said = refuses("/nowhere/ctx");
+    assert!(said.contains("ctx-tui needs ctx: https://"), "{said}");
+    // One without `ctx view` ends at once, as this does.
+    let said = refuses("/usr/bin/false");
+    assert!(said.contains("/usr/bin/false is too old for this ctx-tui: `sudo ctx update`"), "{said}");
 }
