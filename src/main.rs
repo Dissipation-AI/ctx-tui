@@ -4,7 +4,6 @@
 
 mod ctx;
 mod keys;
-mod remote;
 mod rows;
 mod still;
 mod term;
@@ -372,7 +371,7 @@ impl App {
                 }
             }
             // Programs may set the clipboard: the one of the terminal this runs in.
-            Said::Clipboard(c) if c.tab == shown => drop(copy(&c.text, &self.term)),
+            Said::Clipboard(c) if c.tab == shown => copy(&c.text),
             _ => {}
         }
     }
@@ -598,11 +597,12 @@ impl App {
                 }
                 self.all = true;
                 if !text.trim().is_empty() {
-                    self.say(if copy(&text, &self.term) {
-                        format!("Copied {} characters.", text.chars().count())
+                    copy(&text);
+                    let n = text.chars().count();
+                    self.say(if self.term.copies {
+                        format!("Copied {n} characters.")
                     } else {
-                        // Nothing here reaches that clipboard; ctx-tui run beside it does.
-                        format!("Not copied. Run at your end: ctx-tui on {}", hostname())
+                        "If it won't paste, drag with fn or shift held.".into()
                     });
                 }
             }
@@ -721,47 +721,13 @@ fn still_of(s: &Screen) -> Still {
     Still::new(s.lines.clone(), first, end)
 }
 
-/// Whether this runs on the Mac someone is sitting at, whose clipboard is then right here.
-fn on_a_mac() -> bool {
-    cfg!(target_os = "macos") && std::env::var_os("SSH_CONNECTION").is_none()
-}
-
-/// Onto the clipboard of the computer the person is sitting at, and whether it got there: with
-/// pbcopy, else by asking the terminal, however many ssh hops away (OSC 52).
-fn copy(text: &str, term: &Term) -> bool {
-    if on_a_mac() && pbcopy(text).is_ok_and(|ok| ok) {
-        return true;
-    }
+/// Onto the clipboard of the terminal this runs in, however many ssh hops away (OSC 52).
+fn copy(text: &str) {
     let mut out = String::new();
     if crossterm::Command::write_ansi(&crossterm::clipboard::CopyToClipboard::to_clipboard_from(text), &mut out).is_ok()
     {
         term::write(out.as_bytes());
     }
-    term.copies
-}
-
-fn pbcopy(text: &str) -> std::io::Result<bool> {
-    use std::process::{Command, Stdio};
-    let quiet = Stdio::null;
-    // Without a UTF-8 locale it would take the text for Mac Roman.
-    let mut c = Command::new("pbcopy")
-        .env("LC_ALL", "en_US.UTF-8")
-        .stdin(Stdio::piped())
-        .stdout(quiet())
-        .stderr(quiet())
-        .spawn()?;
-    if let Some(mut to) = c.stdin.take() {
-        std::io::Write::write_all(&mut to, text.as_bytes())?;
-    }
-    Ok(c.wait()?.success())
-}
-
-fn hostname() -> String {
-    let mut b = [0u8; 256];
-    // SAFETY: b is valid for its length, and its last byte stays 0.
-    unsafe { libc::gethostname(b.as_mut_ptr().cast(), b.len() - 1) };
-    let name = String::from_utf8_lossy(b.split(|c| *c == 0).next().unwrap_or(&[])).into_owned();
-    name.split('.').next().unwrap_or_default().to_string()
 }
 
 /// Where the last tab shown is kept, so the next login starts in it.
@@ -770,9 +736,7 @@ fn memory() -> Option<PathBuf> {
     let dir = var("CTX_HOME")
         .or_else(|| var("XDG_STATE_HOME").map(|d| d.join("ctx-tui")))
         .or_else(|| var("HOME").map(|h| h.join(".local/state/ctx-tui")))?;
-    // Each machine has its own.
-    let of = remote::get().map(|r| format!("-on-{}", r.host.replace('/', "_"))).unwrap_or_default();
-    Some(dir.join(format!("last-tab{of}")))
+    Some(dir.join("last-tab"))
 }
 
 fn remember(tab: u64) {
@@ -806,11 +770,10 @@ fn hear_signals(events: SyncSender<Event>) {
 }
 
 const HELP: &str = "\
-ctx-tui: ctx tabs in this terminal.
+ctx-tui: the ctx tabs of this machine, in this terminal.
 
   ctx-tui                 the tab you were last in
   ctx-tui \"Dev server\"    that tab
-  ctx-tui on HOST         the tabs of another machine, through ssh; also: on HOST \"Dev server\"
 
 ctrl-] opens the list of tabs; everything else is on the screen. Set it as what
 an ssh login starts: https://github.com/Dissipation-AI/ctx-tui#at-login";
@@ -876,13 +839,6 @@ fn main() {
             return println!("ctx-tui {me}{with}");
         }
         [] => None,
-        ["on", host] | ["on", host, _] => {
-            if let Err(e) = remote::connect(host) {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-            args.get(2).cloned()
-        }
         [name] => Some(name.to_string()),
         _ => {
             eprintln!("{HELP}");

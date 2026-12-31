@@ -86,50 +86,17 @@ impl Tui {
     }
 
     fn start(&self) {
-        self.start_with("");
-    }
-
-    /// With a pbcopy that keeps the text, and an ssh that logs in to `inner`'s machine: this one.
-    fn start_with(&self, words: &str) {
-        let (bin, inner) = (self.outer.dir.join("bin"), self.inner.dir.display());
-        if !bin.exists() {
-            std::fs::create_dir(&bin).unwrap();
-            let real = Command::new("sh").args(["-c", "command -v \"$0\"", &ctx_bin()]).output().unwrap();
-            let real = String::from_utf8(real.stdout).unwrap();
-            let copied = self.outer.dir.join("copied");
-            for (name, does) in [
-                ("pbcopy", format!("cat >{}", copied.display())),
-                (
-                    "ssh",
-                    format!(
-                        "echo \"$@\" >>{}/ssh.log\nfor w; do :; done\nCTX_HOME={inner} HOME={inner}/home PATH={}:$PATH exec sh -c \"$w\"",
-                        self.outer.dir.display(),
-                        bin.display()
-                    ),
-                ),
-                ("ctx", format!("exec {} \"$@\"", real.trim())),
-            ] {
-                std::fs::write(bin.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
-                std::fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            }
-        }
         if !self.outer.ctx(&["list", "tabs"]).contains("\"T\"") {
             self.outer.ctx(&["open", "tab", "named", "T"]);
         }
         let run = format!(
-            "env -u CTX_TAB -u SSH_CONNECTION PATH={}:$PATH CTX_BIN={} CTX_HOME={} {} {words}",
-            bin.display(),
-            // Over ssh nothing here needs a ctx, or knows where the other machine keeps its own.
-            if words.starts_with("on ") { "/none".into() } else { ctx_bin() },
-            if words.starts_with("on ") { self.outer.dir.join("tui").display().to_string() } else { inner.to_string() },
+            "env -u CTX_TAB CTX_BIN={} CTX_HOME={} {}",
+            ctx_bin(),
+            self.inner.dir.display(),
             env!("CARGO_BIN_EXE_ctx-tui")
         );
         self.outer.ctx(&["run", "in", "T", &run, "without", "waiting"]);
         self.sees("Tabs ctrl-]");
-    }
-
-    fn copied(&self) -> String {
-        std::fs::read_to_string(self.outer.dir.join("copied")).unwrap()
     }
 
     fn screen(&self) -> Vec<String> {
@@ -339,9 +306,6 @@ fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
     t.mouse(32, (2, y + 1), 'M');
     t.mouse(0, (2, y + 1), 'm');
     t.sees("Copied 8 characters.");
-    if cfg!(target_os = "macos") {
-        assert_eq!(t.copied(), "beta\ngam");
-    }
 
     // Every byte typed reaches the program; ctrl-] does when pressed twice.
     t.enter("clear; cat -v");
@@ -376,34 +340,6 @@ fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
     t.press("q");
     t.enter("echo after-$((1+1))");
     t.draws("after-2");
-}
-
-#[test]
-fn another_machines_tabs_are_shown_and_copied_from_here() {
-    let t = Tui::new("c");
-    t.start_with("on box");
-    t.enter("clear; echo 'it'\\''s é here'");
-    t.draws("it's é here");
-    if cfg!(target_os = "macos") {
-        let y = t.screen().iter().position(|l| l == "it's é here").unwrap();
-        t.mouse(0, (0, y), 'M');
-        t.mouse(32, (10, y), 'M');
-        t.mouse(0, (10, y), 'm');
-        t.sees("Copied 11 characters.");
-        assert_eq!(t.copied(), "it's é here");
-        // What a program there copies comes here too.
-        t.enter("clear; printf '\\033]52;c;ZnJvbSBpdA==\\a'; echo so''nt");
-        t.sees("sont");
-        wait("the program's text", || t.copied() == "from it");
-    }
-    // A name with a space gets there whole.
-    t.press("ctrl-]");
-    t.sees("Search");
-    t.enter("Dev server");
-    wait("the tab", || t.inner.ctx(&["list", "tabs"]).contains("Dev server"));
-    let log = std::fs::read_to_string(t.outer.dir.join("ssh.log")).unwrap();
-    assert!(log.lines().all(|l| l.contains(" box ")), "{log}");
-    assert!(log.lines().skip(1).all(|l| l.contains("BatchMode=yes")), "{log}");
 }
 
 /// What ctx-tui says, and that it fails, with this as its ctx.
