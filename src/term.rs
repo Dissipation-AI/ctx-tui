@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 pub struct Term {
     /// It speaks the kitty keyboard protocol, so ctrl-< and shift-enter exist.
     pub kitty: bool,
+    /// It's known to take text for the clipboard. Terminal.app isn't: it drops it without a word.
+    pub copies: bool,
     /// Its colours, when it says: tabs are drawn with them.
     pub look: Option<Look>,
     /// What was typed before it had answered, such as while ssh was still connecting.
@@ -39,7 +41,7 @@ impl Term {
             leave(kitty);
             hook(p);
         }));
-        Ok(Term { kitty, look: look(&answers), early: typed(&answers) })
+        Ok(Term { kitty, copies: copies(&answers, kitty), look: look(&answers), early: typed(&answers) })
     }
 }
 
@@ -80,6 +82,12 @@ fn ask() -> String {
         }
     }
     String::from_utf8_lossy(&got).into_owned()
+}
+
+/// Nothing answers a copy (OSC 52), so go by what the terminal is: a 52 in what it says it can do,
+/// or the kitty keyboard protocol, whose terminals all have it.
+fn copies(answers: &str, kitty: bool) -> bool {
+    kitty || find(answers, "\x1b[?", "c").is_some_and(|n| n.split(';').skip(1).any(|p| p == "52"))
 }
 
 /// What's between `start` and `end` in an answer (parameters only, so not across answers).
@@ -170,6 +178,10 @@ mod tests {
         assert_eq!(find(a, "\x1b[?", "u"), Some("0"));
         assert_eq!(find(a, "\x1b[?", "c"), Some("62;22"));
         assert!(look("\x1b[?1;2c").is_none());
+        // Terminal.app says the first; the second has a clipboard.
+        assert!(!copies("\x1b[?1;2c", false));
+        assert!(copies("\x1b[?62;22;52c", false));
+        assert!(copies("\x1b[?0u\x1b[?62;22c", true));
     }
 
     #[test]

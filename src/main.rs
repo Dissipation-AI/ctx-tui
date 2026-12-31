@@ -598,7 +598,12 @@ impl App {
                 self.all = true;
                 if !text.trim().is_empty() {
                     copy(&text);
-                    self.say(format!("Copied {} characters.", text.chars().count()));
+                    let n = text.chars().count();
+                    self.say(if self.term.copies {
+                        format!("Copied {n} characters.")
+                    } else {
+                        format!("Sent {n} characters. If they don't paste, drag with fn or shift held.")
+                    });
                 }
             }
             _ => {}
