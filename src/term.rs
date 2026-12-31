@@ -1,26 +1,31 @@
 //! The terminal ctx-tui runs in: its modes, and what it says about itself.
+//!
+//! A tab is on its ordinary screen, so it keeps its scrollback, its mouse and its clipboard. Only
+//! the list and full-screen programs use the other screen.
 
 use crate::view::Look;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers as Mods};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub struct Term {
     /// It speaks the kitty keyboard protocol, so ctrl-< and shift-enter exist.
     pub kitty: bool,
-    /// It's known to take text for the clipboard, so ctx-tui can have the mouse and copy what's
-    /// dragged over. Any other (Terminal.app) keeps its mouse, and selects and copies by itself.
-    pub copies: bool,
     /// Its colours, when it says: tabs are drawn with them.
     pub look: Option<Look>,
     /// What was typed before it had answered, such as while ssh was still connecting.
     pub early: Vec<KeyEvent>,
 }
 
-/// Alternate screen, no wrapping, mouse reports as SGR once there are any, bracketed paste, focus.
-const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1006h\x1b[?2004h\x1b[?1004h";
-const LEAVE: &str =
-    "\x1b[?2026l\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?7h\x1b[0 q\x1b[0m\x1b[?25h";
+/// Mouse reports as SGR once there are any, bracketed paste, focus.
+const ENTER: &str = "\x1b[?1006h\x1b[?2004h\x1b[?1004h";
+const LEAVE: &str = "\x1b[?2026l\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[0 q\x1b[0m\x1b[?25h";
+const KITTY: &str = "\x1b[>1u";
+const KITTY_OFF: &str = "\x1b[<u";
+
+/// Whether the other screen is up.
+static OTHER: AtomicBool = AtomicBool::new(false);
 
 pub fn write(bytes: &[u8]) {
     let mut out = std::io::stdout().lock();
@@ -31,11 +36,11 @@ pub fn write(bytes: &[u8]) {
 /// Which mouse reports are asked for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mouse {
-    /// None: the terminal selects text itself.
+    /// None: it's the terminal's, to scroll, select and copy with.
     Terminals,
-    /// Buttons, wheel and dragging.
+    /// Buttons, wheel and dragging: for the list.
     Buttons,
-    /// Every movement too.
+    /// Every movement too: for a program that asks for the mouse.
     All,
 }
 
@@ -51,13 +56,15 @@ impl Mouse {
 }
 
 impl Term {
-    /// Who has the mouse: `list` when the list of tabs is open, `program` when the tab's program
-    /// asks for it, `scrolled` when what's shown is above that.
-    pub fn mouse(&self, list: bool, program: bool, scrolled: bool) -> Mouse {
-        match (list, program) {
-            (false, true) if self.copies || !scrolled => Mouse::All,
-            (false, _) if !self.copies => Mouse::Terminals,
-            _ => Mouse::Buttons,
+    /// Go to the other screen, or back, if that isn't where it is. Each has key modes of its own.
+    pub fn other_screen(&self, out: &mut String, on: bool) {
+        if OTHER.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        let (push, pop) = if self.kitty { (KITTY, KITTY_OFF) } else { ("", "") };
+        match on {
+            true => out.extend(["\x1b[?1049h\x1b[2J", push]),
+            false => out.extend([pop, "\x1b[?1049l"]),
         }
     }
 
@@ -67,23 +74,23 @@ impl Term {
         let kitty = find(&answers, "\x1b[?", "u").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
         write(ENTER.as_bytes());
         if kitty {
-            write(b"\x1b[>1u");
+            write(KITTY.as_bytes());
         }
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |p| {
             leave(kitty);
             hook(p);
         }));
-        Ok(Term { kitty, copies: copies(&answers, kitty), look: look(&answers), early: typed(&answers) })
+        Ok(Term { kitty, look: look(&answers), early: typed(&answers) })
     }
 }
 
 pub fn leave(kitty: bool) {
-    if kitty {
-        write(b"\x1b[<u");
+    let pop = if kitty { KITTY_OFF } else { "" };
+    if OTHER.swap(false, Ordering::Relaxed) {
+        write(format!("{pop}\x1b[?1049l").as_bytes());
     }
-    write(LEAVE.as_bytes());
-    write(b"\x1b[?1049l");
+    write(format!("{pop}{LEAVE}").as_bytes());
     let _ = crossterm::terminal::disable_raw_mode();
 }
 
@@ -115,12 +122,6 @@ fn ask() -> String {
         }
     }
     String::from_utf8_lossy(&got).into_owned()
-}
-
-/// Nothing answers a copy (OSC 52), so go by what the terminal is: a 52 in what it says it can do,
-/// or the kitty keyboard protocol, whose terminals all have it.
-fn copies(answers: &str, kitty: bool) -> bool {
-    kitty || find(answers, "\x1b[?", "c").is_some_and(|n| n.split(';').skip(1).any(|p| p == "52"))
 }
 
 /// What's between `start` and `end` in an answer (parameters only, so not across answers).
@@ -211,23 +212,6 @@ mod tests {
         assert_eq!(find(a, "\x1b[?", "u"), Some("0"));
         assert_eq!(find(a, "\x1b[?", "c"), Some("62;22"));
         assert!(look("\x1b[?1;2c").is_none());
-        // Terminal.app says the first; the second has a clipboard.
-        assert!(!copies("\x1b[?1;2c", false));
-        assert!(copies("\x1b[?62;22;52c", false));
-        assert!(copies("\x1b[?0u\x1b[?62;22c", true));
-    }
-
-    #[test]
-    fn a_terminal_that_copies_by_itself_keeps_its_mouse() {
-        let term = |copies| Term { kitty: copies, copies, look: None, early: Vec::new() };
-        let (own, takes) = (term(false), term(true));
-        assert_eq!(own.mouse(false, false, false), Mouse::Terminals);
-        assert_eq!(own.mouse(false, true, true), Mouse::Terminals);
-        // The list, and a program that asks (as without ctx-tui).
-        assert_eq!(own.mouse(true, true, false), Mouse::Buttons);
-        assert_eq!(own.mouse(false, true, false), Mouse::All);
-        assert_eq!(takes.mouse(false, false, false), Mouse::Buttons);
-        assert_eq!(takes.mouse(false, true, true), Mouse::All);
     }
 
     #[test]

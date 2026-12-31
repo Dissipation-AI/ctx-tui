@@ -1,29 +1,25 @@
 # ctx-tui
 
-[ctx](https://github.com/Dissipation-AI/ctx) in a terminal, for machines you reach over ssh. One tab fills the screen, with a line of buttons under it. The tabs belong to the ctx server, so they keep running when the connection drops, and the next login is back in the tab you were in.
-
-```
- ‹ ctrl-<  › ctrl->  Dev server  npm run dev  ~/code/site                  New  Tabs ctrl-]
-```
+[ctx](https://github.com/Dissipation-AI/ctx) in a terminal, for machines you reach over ssh. It looks and works like the ssh session you'd have without it, except that a key switches between tabs. The tabs belong to the ctx server, so they keep running when the connection drops, and the next login is back in the tab you were in.
 
 It is to a headless machine what CTX.app is to a Mac: only a viewer. There are no panes, no modes and nothing to configure.
 
 ## Using it
 
-One key to know: **ctrl-]** opens the list of tabs. Everything else is written on the screen, and can be clicked.
+The tab is printed into your terminal like any shell's output. So scrolling, selecting, copying and searching are your terminal's own, and work as they always do there. Switching to another tab clears the terminal and prints that tab, with its last 5,000 lines of scrollback.
+
+One key to know, which the window's title also shows: **ctrl-]** opens the list of tabs.
 
 | | |
 |---|---|
 | ctrl-] | the list of tabs: type to search names, commands and folders, enter to open one |
 | ctrl-< and ctrl-> | the previous and next tab. In Terminal.app and others without these keys: ctrl-], then < or > |
-| wheel, shift-pageup, shift-pagedown | scroll back; typing returns to the end |
-| drag | copy, to the clipboard of the computer you're sitting at |
 
-In the list, enter on a search that finds nothing opens a new tab with that name. ctrl-n opens a tab beside the selected one, ctrl-x closes the selected one, ctrl-c leaves. Every other key goes to the program in the tab, and so does the mouse when the program asks for it (Claude Code's full-screen mode, vim, btop). Pressing ctrl-] twice sends the program a ctrl-].
+In the list, enter on a search that finds nothing opens a new tab with that name. ctrl-n opens a tab beside the selected one, ctrl-x closes the selected one, ctrl-c leaves. What's written there can be clicked too. Every other key goes to the program in the tab. Pressing ctrl-] twice sends the program a ctrl-].
 
-ctrl-< and ctrl-> exist only in terminals with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (CTX.app, Ghostty, kitty, WezTerm, iTerm2 and others). The line shows whichever keys work in yours.
+ctrl-< and ctrl-> exist only in terminals with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (CTX.app, Ghostty, kitty, WezTerm, iTerm2 and others).
 
-Terminal.app takes no text from programs, so there ctx-tui leaves the mouse to it: select and cmd-C as anywhere else, and use the keys above for the rest (clicks and the wheel work in the list). The same goes for any terminal that doesn't say it accepts OSC 52. A program that asks for the mouse gets it there too; hold fn (shift in most others) to select in spite of it.
+A program that asks for the mouse gets it, as over plain ssh (vim, btop, Claude Code's full-screen mode). To select text in spite of it, hold fn in Terminal.app, or shift in most others.
 
 `ctx show "Dev server"`, typed anywhere on the machine, brings that tab up here. A tab has one size, so when two logins show the same tab it takes the size of whoever types.
 
@@ -55,7 +51,7 @@ scp, sftp and `ssh host command` are not affected. `ssh -t host bash` gets a she
 
 ## How it works
 
-Each button and key runs a `ctx` sentence: `ctx list tabs`, `ctx open tab in window 1 at ~/code/site`, `ctx close tab 4`. The tab's screen comes from one `ctx view as json`, which writes a line of JSON with the rows that changed, already drawn, and reads the keys by name ([the format](https://github.com/Dissipation-AI/ctx/blob/main/docs/view.md)). ctx's server is the terminal emulator, so ctx-tui doesn't contain one, nor any other part of ctx.
+Each button and key runs a `ctx` sentence: `ctx list tabs`, `ctx open tab in window 1 at ~/code/site`, `ctx close tab 4`. The tab's screen comes from one `ctx view as json`, which writes a line of JSON with the rows that changed, already drawn, and reads the keys by name ([the format](https://github.com/Dissipation-AI/ctx/blob/main/docs/view.md)). Rows that leave the top of the tab's screen are printed into the terminal's scrollback; the list and full-screen programs use the other screen. ctx's server is the terminal emulator, so ctx-tui doesn't contain one, nor any other part of ctx.
 
 It is Rust, with crossterm for reading keys and no UI framework: the server decides how wide each character is, and a framework would decide again.
 

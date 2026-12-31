@@ -1,11 +1,11 @@
-//! ctx-tui: ctx in a terminal, for machines without CTX.app. One tab fills the screen, with a line
-//! of buttons under it; a list switches between tabs. There's nothing to attach to or detach from:
+//! ctx-tui: ctx in a terminal, for machines without CTX.app. The terminal is the tab's, as if the
+//! shell ran in it, and a key opens a list to switch to another. There's nothing to attach to or detach from:
 //! the tabs are the ctx server's, and this shows them.
 
 mod ctx;
 mod keys;
+mod print;
 mod rows;
-mod still;
 mod term;
 mod ui;
 mod view;
@@ -14,11 +14,11 @@ use crossterm::event::{
     self, Event as Input, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ctx::Tab;
+use print::Printed;
 use rows::Row;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
-use still::Still;
 use term::{Mouse, Term};
 use ui::{Action, List, Theme};
 use view::{Answer, Input as Typed, Reply, Said, ScreenUpdate, View};
@@ -57,18 +57,8 @@ struct Screen {
     mouse: bool,
     full_screen: bool,
     history: (u64, u64),
-}
-
-/// A press of the left button that hasn't been let go.
-#[derive(Clone, PartialEq)]
-enum Press {
-    /// On a button, which acts when let go over it (so that a last report doesn't come after
-    /// ctx-tui has left, and end up typed at a shell).
-    Button(Action),
-    /// On the tab, at this row (counted from the bottom) and column: dragging selects.
-    Select(usize, usize),
-    /// Handed to the program, which gets the rest too.
-    Program,
+    /// The server has sent it.
+    here: bool,
 }
 
 struct App {
@@ -83,18 +73,23 @@ struct App {
     /// The request that showed it, until a list of tabs has it: earlier lists may still come.
     showing: Option<u64>,
     screen: Screen,
-    still: Option<Still>,
-    press: Option<Press>,
+    printed: Printed,
+    /// A full-screen program's screen, as drawn.
+    drawn: Vec<Row>,
+    /// When the terminal's size last changed: a drag changes it all the time.
+    resized: Option<Instant>,
+    /// What the left button went down on. It acts when let go over it (so that a last report
+    /// doesn't come after ctx-tui has left, and end up typed at a shell).
+    press: Option<Action>,
     list: Option<List>,
     tabs: Vec<Tab>,
     listing: bool,
     listed: Instant,
     notice: Option<(String, Instant)>,
     buttons: Vec<ui::Button>,
-    /// What to draw again: everything, or these rows of the tab, or the bar.
+    /// What to draw again: the list or the tab, and the title.
     all: bool,
-    dirty: Vec<bool>,
-    bar: bool,
+    title: bool,
     /// The mouse reports being asked for.
     mouse: Mouse,
     /// A tab is being opened: what's typed meanwhile is for it.
@@ -104,14 +99,9 @@ struct App {
 }
 
 impl App {
-    /// Rows for the tab: all but the bar's.
-    fn tab_size(&self) -> (u16, u16) {
-        (self.size.0, self.size.1.saturating_sub(1).max(1))
-    }
-
     fn say(&mut self, s: impl Into<String>) {
         self.notice = Some((s.into(), Instant::now()));
-        self.bar = true;
+        self.title = true;
     }
 
     /// Run something that takes a while (a `ctx` sentence) and hear what came of it as an event.
@@ -142,9 +132,10 @@ impl App {
         if self.shown == Some(tab) && self.view.is_some() {
             return;
         }
-        self.still = None;
         self.press = None;
         self.screen = Screen::default();
+        self.printed.again();
+        self.title = true;
         if self.view.is_none() {
             self.serial += 1;
             match View::open(self.serial, &self.events) {
@@ -156,7 +147,7 @@ impl App {
                 }
             }
         }
-        let size = self.tab_size();
+        let size = self.size;
         if let Some(v) = &mut self.view {
             self.showing = Some(v.show(tab, self.term.look.as_ref(), size));
         }
@@ -165,7 +156,6 @@ impl App {
     }
 
     fn open_list(&mut self) {
-        self.still = None;
         self.list = Some(List { selected: self.shown, ..List::default() });
         self.all = true;
         self.list_tabs(For::List);
@@ -287,7 +277,7 @@ impl App {
         };
         if self.tabs != tabs {
             self.tabs = tabs;
-            self.bar = true;
+            self.title = true;
             self.all |= self.list.is_some();
         }
         match why {
@@ -342,11 +332,9 @@ impl App {
             Said::Screen(u) if u.tab == shown => self.on_screen(u),
             Said::Reply(Reply { id, .. }) if id.is_some() && id == self.showing => self.ended(),
             Said::Reply(Reply { id: Some(id), ok: Some(Answer::Lines(h)) }) => {
-                let width = self.size.0 as usize;
-                if self.still.as_mut().is_some_and(|s| s.arrived(id, h, width)) {
-                    self.scroll(0);
-                }
+                self.scrollback(id, Some(h));
             }
+            Said::Reply(Reply { id: Some(id), .. }) => self.scrollback(id, None),
             Said::Tabs(list) => {
                 let own = list.windows.iter().flat_map(|w| w.tabs.iter().map(move |t| (w, t)));
                 let Some((w, t)) = own.into_iter().find(|(_, t)| t.number == shown) else {
@@ -361,12 +349,12 @@ impl App {
                 match self.tabs.iter_mut().find(|t| t.number == new.number) {
                     Some(old) => {
                         new.depth = old.depth;
-                        self.bar |= *old != new;
+                        self.title |= *old != new;
                         *old = new;
                     }
                     None => {
                         self.tabs.push(new);
-                        self.bar = true;
+                        self.title = true;
                     }
                 }
             }
@@ -380,14 +368,11 @@ impl App {
         let s = &mut self.screen;
         let rows = (u.rows as usize).min(1000);
         s.lines.resize(rows, Row::default());
-        self.dirty.resize(rows, true);
         for r in u.changed {
             if let Some(line) = s.lines.get_mut(r.row as usize) {
                 *line = Row { runs: r.runs, wraps: r.wraps };
-                self.dirty[r.row as usize] = true;
             }
         }
-        self.all |= s.columns != u.columns;
         s.columns = u.columns;
         s.cursor = u.cursor.filter(|_| u.cursor_visible);
         s.shape = match &u.cursor_shape[..] {
@@ -397,16 +382,37 @@ impl App {
         } - u.cursor_blink as u8;
         s.mouse = u.mouse_tracking;
         s.full_screen = u.full_screen;
+        // (A full-screen program's screen isn't the end of the scrollback.)
         s.history = (u.history_first, u.history_end);
+        s.here = true;
+        self.printed.changed();
+        self.all = true;
+    }
+
+    /// The lines that went up from the tab's screen: they go into the terminal's scrollback.
+    fn scrollback(&mut self, request: u64, h: Option<view::HistoryLines>) {
+        if !self.printed.is_reply(request) {
+            return;
+        }
+        let mut out = String::from(BEGIN);
+        self.term.other_screen(&mut out, false);
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let screen = print::fit(&self.screen.lines, height);
+        self.printed.arrived(&mut out, h, screen, width, self.screen.history.1);
+        out.push_str(END);
+        term::write(out.as_bytes());
+        self.all = true;
     }
 
     fn on_input(&mut self, i: Input) {
         match i {
             Input::Resize(w, h) => {
                 self.size = (w.max(1), h.max(2));
-                self.still = None;
+                self.resized = Some(Instant::now());
+                self.drawn.clear();
+                self.printed.again();
                 self.all = true;
-                let size = self.tab_size();
+                let size = self.size;
                 if let Some(c) = &mut self.view {
                     c.resize(size);
                 }
@@ -433,14 +439,10 @@ impl App {
         }
     }
 
-    /// Something typed: it goes to the tab as it is now, so out of the scrollback first.
     fn type_in(&mut self, input: Typed) {
-        if self.still.take().is_some() {
-            self.all = true;
-        }
         // Another viewer (CTX.app, another login) may have sized the tab for itself. A tab has one
         // size: that of whoever types.
-        let size = self.tab_size();
+        let size = self.size;
         if (self.screen.columns, self.screen.lines.len() as u16) != size
             && let Some(c) = &mut self.view
         {
@@ -450,15 +452,10 @@ impl App {
     }
 
     fn on_key(&mut self, k: KeyEvent) {
-        let page = self.tab_size().1 as isize - 1;
-        // A full-screen program has no scrollback, and may have a use for these.
-        let scrolls = !self.screen.full_screen;
         match keys::own(&k, self.term.kitty) {
             Some(keys::Own::Tabs) => self.act(Action::Tabs),
             Some(keys::Own::Previous) => self.act(Action::Previous),
             Some(keys::Own::Next) => self.act(Action::Next),
-            Some(keys::Own::PageUp) if scrolls => self.scroll(page),
-            Some(keys::Own::PageDown) if scrolls => self.scroll(-page),
             _ => {
                 if let Some(i) = keys::input(&k, self.term.kitty) {
                     self.type_in(i);
@@ -516,178 +513,112 @@ impl App {
         }
     }
 
+    /// The list's, or a program's that asked for the mouse; else the terminal keeps it.
     fn on_mouse(&mut self, m: MouseEvent) {
-        let (x, y) = (m.column as usize, m.row as usize);
-        let down = m.kind == MouseEventKind::Down(MouseButton::Left);
-        let wheel = match m.kind {
-            MouseEventKind::ScrollUp => 3,
-            MouseEventKind::ScrollDown => -3,
-            _ => 0,
-        };
-        if let Some(l) = &mut self.list
-            && wheel != 0
-        {
-            l.step(&self.tabs, -wheel / 3);
-            self.all = true;
-            return;
-        }
-        let button = self.buttons.iter().find(|(by, bx, _)| *by == y && bx.contains(&x)).map(|b| b.2.clone());
-        if down && let Some(a) = button {
-            self.press = Some(Press::Button(a));
-            return;
-        }
-        if let Some(Press::Button(a)) = &self.press {
-            if m.kind == MouseEventKind::Up(MouseButton::Left) {
-                let hit = button.as_ref() == Some(a);
-                self.press = None;
-                if let (true, Some(a)) = (hit, button) {
-                    self.act(a);
-                }
-            }
-            return;
-        }
-        let rows = self.tab_size().1 as usize;
-        if self.list.is_some() || (y >= rows && self.press.is_none()) {
-            return;
-        }
-        let y = y.min(rows - 1);
-        // Shift is how terminals select text in spite of a program that uses the mouse.
-        let programs = self.screen.mouse && self.still.is_none() && !m.modifiers.contains(KeyModifiers::SHIFT);
-        if self.press == Some(Press::Program) || (programs && self.press.is_none()) {
-            self.press = match m.kind {
-                MouseEventKind::Down(_) => Some(Press::Program),
-                MouseEventKind::Up(_) => None,
-                _ => self.press.take(),
-            };
-            if let Some(mut i) = keys::mouse(&m) {
-                i.row = y as u16;
+        let Some(l) = &mut self.list else {
+            if let Some(i) = keys::mouse(&m).filter(|_| self.screen.mouse) {
                 self.pass(Typed::Mouse(i));
             }
             return;
-        }
+        };
+        let (x, y) = (m.column as usize, m.row as usize);
+        let on = || self.buttons.iter().find(|b| b.0 == y && b.1.contains(&x)).map(|b| b.2.clone());
         match m.kind {
-            _ if wheel != 0 && self.screen.full_screen && self.still.is_none() => {
-                // What terminals do for full-screen programs that don't use the mouse (less, man).
-                let key = if wheel > 0 { "up" } else { "down" };
-                for _ in 0..3 {
-                    self.pass(Typed::Key(key.into()));
-                }
-            }
-            _ if wheel != 0 => self.scroll(wheel),
-            MouseEventKind::Down(MouseButton::Left) if self.term.copies => {
-                let row = match &self.still {
-                    Some(s) => s.at(y),
-                    None => self.screen.lines.len().saturating_sub(1).saturating_sub(y),
-                };
-                self.press = Some(Press::Select(row, x));
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                let Some(Press::Select(row, col)) = self.press else { return };
-                let still = self.still.get_or_insert_with(|| still_of(&self.screen));
-                still.selection = Some([(row, col), (still.at(y), x)]);
-                self.all = true;
-            }
+            MouseEventKind::ScrollUp => l.step(&self.tabs, -1),
+            MouseEventKind::ScrollDown => l.step(&self.tabs, 1),
+            MouseEventKind::Down(MouseButton::Left) => self.press = on(),
             MouseEventKind::Up(MouseButton::Left) => {
-                self.press = None;
-                let Some(s) = self.still.as_mut().filter(|s| s.selection.is_some()) else { return };
-                let text = s.copy();
-                s.selection = None;
-                if s.offset == 0 {
-                    self.still = None;
-                }
-                self.all = true;
-                if !text.trim().is_empty() {
-                    copy(&text);
-                    self.say(format!("Copied {} characters.", text.chars().count()));
+                let on = on();
+                if let Some(a) = self.press.take().filter(|p| Some(p) == on.as_ref()) {
+                    self.act(a);
                 }
             }
-            _ => {}
-        }
-    }
-
-    fn scroll(&mut self, up: isize) {
-        let still = self.still.get_or_insert_with(|| still_of(&self.screen));
-        still.scroll(up);
-        if let (Some((from, count)), Some(c)) = (still.need(), &mut self.view) {
-            let id = c.history(from, count);
-            still.asked(id);
-        }
-        // Back at the bottom, or there's nothing above: live again.
-        if still.offset == 0 && still.selection.is_none() && (up < 0 || !still.waiting()) {
-            self.still = None;
+            _ => return,
         }
         self.all = true;
     }
 
     fn draw(&mut self) {
-        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
-        let rows = height - 1;
-        let any = self.all || self.bar || (self.list.is_none() && self.still.is_none());
-        if !any {
+        if self.title {
+            self.title = false;
+            let name = self.info().map_or("ctx", |t| &t.name);
+            let note = self.notice.as_ref().map_or("ctrl-] for tabs", |n| &n.0);
+            term::write(format!("\x1b]2;{} - {}\x1b\\", ctx::plain(name), ctx::plain(note)).as_bytes());
+        }
+        if !self.all {
             return;
         }
-        let mut out = String::from("\x1b[?2026h\x1b[?25l");
-        let notice = self.notice.as_ref().map(|n| &n.0[..]);
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let mut out = String::from(BEGIN);
         if let Some(l) = &mut self.list {
+            self.term.other_screen(&mut out, true);
+            self.drawn.clear();
             self.buttons.clear();
-            let size = (width, height);
-            l.draw(&mut out, &self.theme, size, &self.tabs, self.shown, notice, &mut self.buttons);
+            let notice = self.notice.as_ref().map(|n| &n.0[..]);
+            l.draw(&mut out, &self.theme, (width, height), &self.tabs, self.shown, notice, &mut self.buttons);
             out.push_str("\x1b[6 q\x1b[?25h");
         } else {
-            for y in 0..rows {
-                if !self.all && (self.still.is_some() || !self.dirty.get(y).is_some_and(|d| *d)) {
-                    continue;
+            if !self.screen.here || self.waits_for_size() {
+                return;
+            }
+            let screen = print::fit(&self.screen.lines, height);
+            if self.screen.full_screen {
+                self.term.other_screen(&mut out, true);
+                print::draw(&mut out, &self.drawn, &screen, width);
+                self.drawn = screen;
+            } else {
+                if let (Some((from, count)), Some(v)) =
+                    (self.printed.need(&screen, self.screen.history), &mut self.view)
+                {
+                    self.printed.asked(v.history(from, count));
                 }
-                let blank = Row::default();
-                let (row, selected) = match &self.still {
-                    Some(s) => (s.line(y), s.selected(y)),
-                    None => (self.screen.lines.get(y), 0..0),
-                };
-                rows::draw(&mut out, y, width, row.unwrap_or(&blank), selected);
-            }
-            if self.still.is_none() {
-                self.dirty.fill(false);
-            }
-            if self.all || self.bar {
-                self.buttons.clear();
-                let tab = self.tabs.iter().find(|t| Some(t.number) == self.shown);
-                let up = self.still.as_ref().map_or(0, |s| s.offset);
-                let at = (width, rows);
-                ui::bar(
-                    &mut out,
-                    &self.theme,
-                    at,
-                    tab,
-                    notice,
-                    up,
-                    (self.term.kitty, self.term.copies),
-                    &mut self.buttons,
-                );
-                if let Some(t) = tab {
-                    out.push_str(&format!("\x1b]2;{}\x1b\\", t.name));
+                if self.printed.waiting() {
+                    return;
                 }
+                self.drawn.clear();
+                self.term.other_screen(&mut out, false);
+                self.printed.print(&mut out, &[], screen, width);
             }
-            if let (Some([x, y]), None) = (self.screen.cursor, &self.still)
-                && (y as usize) < rows
+            let above = self.screen.lines.len().saturating_sub(height);
+            if let Some([x, y]) = self.screen.cursor
+                && let Some(y) = (y as usize).checked_sub(above)
+                && y < height
             {
                 let x = (x as usize).min(width - 1);
                 out.push_str(&format!("\x1b[{};{}H\x1b[{} q\x1b[?25h", y + 1, x + 1, self.screen.shape));
             }
         }
-        let mouse = self.term.mouse(self.list.is_some(), self.screen.mouse, self.still.is_some());
+        let mouse = match (&self.list, self.screen.mouse) {
+            (Some(_), _) => Mouse::Buttons,
+            (None, true) => Mouse::All,
+            (None, false) => Mouse::Terminals,
+        };
         if mouse != self.mouse {
             self.mouse = mouse;
             out.push_str(mouse.modes());
         }
-        out.push_str("\x1b[?2026l");
+        out.push_str(END);
         term::write(out.as_bytes());
-        (self.all, self.bar) = (false, false);
+        self.all = false;
+    }
+
+    /// After a new size: until it has settled and the tab has it, printing would be for nothing.
+    fn waits_for_size(&mut self) -> bool {
+        let Some(at) = self.resized else { return false };
+        let has = (self.screen.columns, self.screen.lines.len() as u16) == self.size;
+        let wait = Duration::from_millis(if has { 100 } else { 500 });
+        if at.elapsed() < wait {
+            return true;
+        }
+        self.resized = None;
+        false
     }
 
     fn run(&mut self, events: &Receiver<Event>) -> Result<(), String> {
         loop {
             // Nothing happens between events, except a notice going away and the list's refresh.
             let wait = match (&self.list, &self.notice) {
+                _ if self.resized.is_some() => Duration::from_millis(50),
                 (None, None) => Duration::from_secs(3600),
                 _ => Duration::from_millis(500),
             };
@@ -708,7 +639,7 @@ impl App {
             }
             if self.notice.as_ref().is_some_and(|n| n.1.elapsed() > Duration::from_secs(4)) {
                 self.notice = None;
-                (self.bar, self.all) = (true, self.all || self.list.is_some());
+                (self.title, self.all) = (true, self.all || self.list.is_some());
             }
             if self.list.is_some() && self.listed.elapsed() > Duration::from_secs(1) {
                 self.list_tabs(For::List);
@@ -718,11 +649,9 @@ impl App {
     }
 }
 
-fn still_of(s: &Screen) -> Still {
-    // A full-screen program's screen isn't the end of the scrollback.
-    let (first, end) = if s.full_screen { (0, 0) } else { s.history };
-    Still::new(s.lines.clone(), first, end)
-}
+/// Around what's drawn: at once, where the terminal can, and with no cursor meanwhile.
+const BEGIN: &str = "\x1b[?2026h\x1b[?25l";
+const END: &str = "\x1b[?2026l";
 
 /// Onto the clipboard of the terminal this runs in, however many ssh hops away (OSC 52).
 fn copy(text: &str) {
@@ -809,7 +738,9 @@ fn start(name: Option<String>) -> Result<(), String> {
         shown: None,
         showing: None,
         screen: Screen::default(),
-        still: None,
+        printed: Printed::default(),
+        drawn: Vec::new(),
+        resized: None,
         press: None,
         list: None,
         tabs: Vec::new(),
@@ -818,8 +749,7 @@ fn start(name: Option<String>) -> Result<(), String> {
         notice: None,
         buttons: Vec::new(),
         all: true,
-        dirty: Vec::new(),
-        bar: true,
+        title: true,
         mouse: Mouse::Terminals,
         opening: true,
         typed: early.into_iter().map(Input::Key).collect(),
@@ -827,7 +757,10 @@ fn start(name: Option<String>) -> Result<(), String> {
     };
     app.list_tabs(For::Start(name));
     let r = app.run(&rx);
+    let bottom = app.printed.bottom();
     term::leave(kitty);
+    // What follows goes under the tab's text.
+    term::write(format!("\x1b[{};1H{}\x1b[J", bottom.max(1), if bottom > 0 { "\r\n" } else { "" }).as_bytes());
     r
 }
 
