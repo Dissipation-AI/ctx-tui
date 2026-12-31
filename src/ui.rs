@@ -125,7 +125,8 @@ pub fn bar(
     tab: Option<&Tab>,
     notice: Option<&str>,
     scrolled: usize,
-    keys: bool,
+    // Whether the terminal has these keys, and whether clicks are reported.
+    (keys, mouse): (bool, bool),
     buttons: &mut Vec<Button>,
 ) {
     // Without them, the same after ctrl-].
@@ -135,9 +136,13 @@ pub fn bar(
         _ => ("", ""),
     };
     let mut l = Line::new(out, y, width);
-    l.button(t, "‹", back, Action::Previous, buttons);
-    l.button(t, "›", on, Action::Next, buttons);
+    // What can't be clicked is only shown with its key.
+    if mouse || !back.is_empty() {
+        l.button(t, "‹", back, Action::Previous, buttons);
+        l.button(t, "›", on, Action::Next, buttons);
+    }
     let right = [("New", "", Action::New), ("Tabs", "ctrl-]", Action::Tabs)];
+    let right = if mouse { &right[..] } else { &right[1..] };
     let right_at = width.saturating_sub(right.iter().map(|(a, b, _)| size(a, b)).sum());
     l.put(&t.bar, " ");
     if let Some(n) = notice {
@@ -156,7 +161,7 @@ pub fn bar(
         }
     }
     l.to(&t.bar, right_at);
-    for (label, key, action) in right {
+    for (label, key, action) in right.iter().cloned() {
         l.button(t, label, key, action, buttons);
     }
     l.end(&t.bar);
@@ -334,7 +339,7 @@ mod tests {
         for width in [20, 34, 60, 80, 200] {
             for keys in [true, false] {
                 let (mut out, mut buttons) = (String::new(), Vec::new());
-                bar(&mut out, &Theme::new(None), (width, 0), Some(&tabs[0]), None, 0, keys, &mut buttons);
+                bar(&mut out, &Theme::new(None), (width, 0), Some(&tabs[0]), None, 0, (keys, keys), &mut buttons);
                 assert_eq!(shown(&out)[0].width(), width, "{:?}", shown(&out));
             }
             let mut list = List { selected: Some(tabs[20].number), ..Default::default() };

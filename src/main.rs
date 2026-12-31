@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 use still::Still;
-use term::Term;
+use term::{Mouse, Term};
 use ui::{Action, List, Theme};
 use view::{Answer, Input as Typed, Reply, Said, ScreenUpdate, View};
 
@@ -95,8 +95,8 @@ struct App {
     all: bool,
     dirty: Vec<bool>,
     bar: bool,
-    /// Whether every mouse movement is being reported (only when the program wants it).
-    motion: bool,
+    /// The mouse reports being asked for.
+    mouse: Mouse,
     /// A tab is being opened: what's typed meanwhile is for it.
     opening: bool,
     typed: Vec<Input>,
@@ -574,7 +574,7 @@ impl App {
                 }
             }
             _ if wheel != 0 => self.scroll(wheel),
-            MouseEventKind::Down(MouseButton::Left) => {
+            MouseEventKind::Down(MouseButton::Left) if self.term.copies => {
                 let row = match &self.still {
                     Some(s) => s.at(y),
                     None => self.screen.lines.len().saturating_sub(1).saturating_sub(y),
@@ -598,12 +598,7 @@ impl App {
                 self.all = true;
                 if !text.trim().is_empty() {
                     copy(&text);
-                    let n = text.chars().count();
-                    self.say(if self.term.copies {
-                        format!("Copied {n} characters.")
-                    } else {
-                        "If it won't paste, drag with fn or shift held.".into()
-                    });
+                    self.say(format!("Copied {} characters.", text.chars().count()));
                 }
             }
             _ => {}
@@ -658,7 +653,16 @@ impl App {
                 let tab = self.tabs.iter().find(|t| Some(t.number) == self.shown);
                 let up = self.still.as_ref().map_or(0, |s| s.offset);
                 let at = (width, rows);
-                ui::bar(&mut out, &self.theme, at, tab, notice, up, self.term.kitty, &mut self.buttons);
+                ui::bar(
+                    &mut out,
+                    &self.theme,
+                    at,
+                    tab,
+                    notice,
+                    up,
+                    (self.term.kitty, self.term.copies),
+                    &mut self.buttons,
+                );
                 if let Some(t) = tab {
                     out.push_str(&format!("\x1b]2;{}\x1b\\", t.name));
                 }
@@ -670,11 +674,10 @@ impl App {
                 out.push_str(&format!("\x1b[{};{}H\x1b[{} q\x1b[?25h", y + 1, x + 1, self.screen.shape));
             }
         }
-        let motion = self.list.is_none() && self.screen.mouse;
-        if motion != self.motion {
-            self.motion = motion;
-            // Turning 1003 off turns all mouse reports off in some terminals.
-            out.push_str(if motion { "\x1b[?1003h" } else { "\x1b[?1003l\x1b[?1002h" });
+        let mouse = self.term.mouse(self.list.is_some(), self.screen.mouse, self.still.is_some());
+        if mouse != self.mouse {
+            self.mouse = mouse;
+            out.push_str(mouse.modes());
         }
         out.push_str("\x1b[?2026l");
         term::write(out.as_bytes());
@@ -817,7 +820,7 @@ fn start(name: Option<String>) -> Result<(), String> {
         all: true,
         dirty: Vec::new(),
         bar: true,
-        motion: false,
+        mouse: Mouse::Terminals,
         opening: true,
         typed: early.into_iter().map(Input::Key).collect(),
         leave: None,

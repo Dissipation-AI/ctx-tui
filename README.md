@@ -21,7 +21,9 @@ One key to know: **ctrl-]** opens the list of tabs. Everything else is written o
 
 In the list, enter on a search that finds nothing opens a new tab with that name. ctrl-n opens a tab beside the selected one, ctrl-x closes the selected one, ctrl-c leaves. Every other key goes to the program in the tab, and so does the mouse when the program asks for it (Claude Code's full-screen mode, vim, btop). Pressing ctrl-] twice sends the program a ctrl-].
 
-ctrl-< and ctrl-> exist only in terminals with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (CTX.app, Ghostty, kitty, WezTerm, iTerm2 and others). The line shows whichever keys work in yours. Copying needs a terminal that accepts OSC 52, which Terminal.app doesn't. There, hold fn while dragging (shift in most others) to use the terminal's own selection, then copy as usual. ctx-tui says so when it can't tell that the terminal took the text.
+ctrl-< and ctrl-> exist only in terminals with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) (CTX.app, Ghostty, kitty, WezTerm, iTerm2 and others). The line shows whichever keys work in yours.
+
+Terminal.app takes no text from programs, so there ctx-tui leaves the mouse to it: select and cmd-C as anywhere else, and use the keys above for the rest (clicks and the wheel work in the list). The same goes for any terminal that doesn't say it accepts OSC 52. A program that asks for the mouse gets it there too; hold fn (shift in most others) to select in spite of it.
 
 `ctx show "Dev server"`, typed anywhere on the machine, brings that tab up here. A tab has one size, so when two logins show the same tab it takes the size of whoever types.
 

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 pub struct Term {
     /// It speaks the kitty keyboard protocol, so ctrl-< and shift-enter exist.
     pub kitty: bool,
-    /// It's known to take text for the clipboard. Terminal.app isn't: it drops it without a word.
+    /// It's known to take text for the clipboard, so ctx-tui can have the mouse and copy what's
+    /// dragged over. Any other (Terminal.app) keeps its mouse, and selects and copies by itself.
     pub copies: bool,
     /// Its colours, when it says: tabs are drawn with them.
     pub look: Option<Look>,
@@ -16,8 +17,8 @@ pub struct Term {
     pub early: Vec<KeyEvent>,
 }
 
-/// Alternate screen, no wrapping, mouse buttons and wheel (SGR), bracketed paste, focus.
-const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h";
+/// Alternate screen, no wrapping, mouse reports as SGR once there are any, bracketed paste, focus.
+const ENTER: &str = "\x1b[?1049h\x1b[?7l\x1b[?1006h\x1b[?2004h\x1b[?1004h";
 const LEAVE: &str =
     "\x1b[?2026l\x1b[?1004l\x1b[?2004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?7h\x1b[0 q\x1b[0m\x1b[?25h";
 
@@ -27,7 +28,39 @@ pub fn write(bytes: &[u8]) {
     let _ = out.flush();
 }
 
+/// Which mouse reports are asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mouse {
+    /// None: the terminal selects text itself.
+    Terminals,
+    /// Buttons, wheel and dragging.
+    Buttons,
+    /// Every movement too.
+    All,
+}
+
+impl Mouse {
+    pub fn modes(self) -> &'static str {
+        // Turning 1003 off turns all mouse reports off in some terminals.
+        match self {
+            Mouse::Terminals => "\x1b[?1003l\x1b[?1002l",
+            Mouse::Buttons => "\x1b[?1003l\x1b[?1002h",
+            Mouse::All => "\x1b[?1003h",
+        }
+    }
+}
+
 impl Term {
+    /// Who has the mouse: `list` when the list of tabs is open, `program` when the tab's program
+    /// asks for it, `scrolled` when what's shown is above that.
+    pub fn mouse(&self, list: bool, program: bool, scrolled: bool) -> Mouse {
+        match (list, program) {
+            (false, true) if self.copies || !scrolled => Mouse::All,
+            (false, _) if !self.copies => Mouse::Terminals,
+            _ => Mouse::Buttons,
+        }
+    }
+
     pub fn enter() -> std::io::Result<Term> {
         crossterm::terminal::enable_raw_mode()?;
         let answers = ask();
@@ -182,6 +215,19 @@ mod tests {
         assert!(!copies("\x1b[?1;2c", false));
         assert!(copies("\x1b[?62;22;52c", false));
         assert!(copies("\x1b[?0u\x1b[?62;22c", true));
+    }
+
+    #[test]
+    fn a_terminal_that_copies_by_itself_keeps_its_mouse() {
+        let term = |copies| Term { kitty: copies, copies, look: None, early: Vec::new() };
+        let (own, takes) = (term(false), term(true));
+        assert_eq!(own.mouse(false, false, false), Mouse::Terminals);
+        assert_eq!(own.mouse(false, true, true), Mouse::Terminals);
+        // The list, and a program that asks (as without ctx-tui).
+        assert_eq!(own.mouse(true, true, false), Mouse::Buttons);
+        assert_eq!(own.mouse(false, true, false), Mouse::All);
+        assert_eq!(takes.mouse(false, false, false), Mouse::Buttons);
+        assert_eq!(takes.mouse(false, true, true), Mouse::All);
     }
 
     #[test]
