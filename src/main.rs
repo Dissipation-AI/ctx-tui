@@ -602,7 +602,7 @@ impl App {
                     self.say(if self.term.copies {
                         format!("Copied {n} characters.")
                     } else {
-                        format!("Sent {n} characters. If they don't paste, drag with fn or shift held.")
+                        "If it won't paste, drag with fn or shift held.".into()
                     });
                 }
             }
