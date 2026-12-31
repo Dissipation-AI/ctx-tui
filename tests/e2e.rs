@@ -132,8 +132,9 @@ impl Tui {
                 "T" => s.ctx(&["read", "everything", "in", tab]),
                 _ => s.ctx(&["read", "everything", "in", "tab", tab]),
             };
-            // The outer ctx keeps what's cleared too, above this line.
-            let from = if tab == "T" { all.rfind("saved record]").map_or(0, |i| i + 13) } else { 0 };
+            // ctx keeps what's cleared too, above this line. (The tab has one as well when a program in
+            // it cleared, as `clear` does on Linux.)
+            let from = all.rfind("saved record]").map_or(0, |i| i + 13);
             let mut l: Vec<String> = all[from..].trim_start().lines().map(|l| l.trim_end().to_string()).collect();
             while l.last().is_some_and(|l| l.is_empty()) {
                 l.pop();
@@ -353,7 +354,7 @@ fn the_terminal_gets_the_tab_and_programs_their_keys_and_mouse() {
     t.sees("Search");
     t.press("escape");
     t.has_all();
-    t.enter("clear; echo cle''ared");
+    t.enter("clear; printf '\\033[3J'; echo cle''ared");
     t.draws("cleared");
 
     // Every byte typed reaches the program; ctrl-] does when pressed twice.
