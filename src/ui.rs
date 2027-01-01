@@ -1,4 +1,4 @@
-//! What ctx-tui draws itself: the bar under a tab, and the list of tabs.
+//! The list of tabs, the one thing ctx-tui draws itself.
 
 use crate::ctx::Tab;
 use crate::view::Look;
@@ -114,52 +114,6 @@ impl<'a> Line<'a> {
 /// How many columns a button takes.
 fn size(label: &str, key: &str) -> usize {
     label.width() + 2 + if key.is_empty() { 0 } else { key.width() + 1 }
-}
-
-/// The line under a tab. `keys`: this terminal can send ctrl-< and ctrl->.
-#[allow(clippy::too_many_arguments)]
-pub fn bar(
-    out: &mut String,
-    t: &Theme,
-    (width, y): (usize, usize),
-    tab: Option<&Tab>,
-    notice: Option<&str>,
-    scrolled: usize,
-    keys: bool,
-    buttons: &mut Vec<Button>,
-) {
-    // Without them, the same after ctrl-].
-    let (back, on) = match (width >= 90, keys) {
-        (true, true) => ("ctrl-<", "ctrl->"),
-        (true, false) => ("ctrl-] <", "ctrl-] >"),
-        _ => ("", ""),
-    };
-    let mut l = Line::new(out, y, width);
-    l.button(t, "‹", back, Action::Previous, buttons);
-    l.button(t, "›", on, Action::Next, buttons);
-    let right = [("New", "", Action::New), ("Tabs", "ctrl-]", Action::Tabs)];
-    let right_at = width.saturating_sub(right.iter().map(|(a, b, _)| size(a, b)).sum());
-    l.put(&t.bar, " ");
-    if let Some(n) = notice {
-        l.cell(&t.bar, n, right_at);
-    } else if scrolled > 0 {
-        l.cell(&t.bar, &format!("{scrolled} lines up. Type to go back down."), right_at);
-    } else if let Some(tab) = tab {
-        let end = (l.col + tab.name.width() + 1).min(right_at);
-        l.cell(&format!("{};1", t.bar), &tab.name, end);
-        for s in [&tab.running, &tab.folder] {
-            // Not again when the name is made of it.
-            if !s.is_empty() && *s != tab.name && l.col + 2 < right_at {
-                l.put(&t.hint, " ");
-                l.cell(&t.hint, s, (l.col + s.width() + 1).min(right_at));
-            }
-        }
-    }
-    l.to(&t.bar, right_at);
-    for (label, key, action) in right {
-        l.button(t, label, key, action, buttons);
-    }
-    l.end(&t.bar);
 }
 
 #[derive(Default)]
@@ -332,11 +286,6 @@ mod tests {
         let mut tabs: Vec<Tab> = (1..30).map(|n| tab(n, &format!("Tab with a rather long name 漢字 {n}"))).collect();
         tabs[3].window = 2;
         for width in [20, 34, 60, 80, 200] {
-            for keys in [true, false] {
-                let (mut out, mut buttons) = (String::new(), Vec::new());
-                bar(&mut out, &Theme::new(None), (width, 0), Some(&tabs[0]), None, 0, keys, &mut buttons);
-                assert_eq!(shown(&out)[0].width(), width, "{:?}", shown(&out));
-            }
             let mut list = List { selected: Some(tabs[20].number), ..Default::default() };
             let (mut out, mut buttons) = (String::new(), Vec::new());
             list.draw(&mut out, &Theme::new(None), (width, 12), &tabs, None, None, &mut buttons);

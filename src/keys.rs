@@ -10,8 +10,6 @@ pub enum Own {
     Tabs,
     Previous,
     Next,
-    PageUp,
-    PageDown,
 }
 
 /// Without the kitty keyboard protocol ctrl-\ ] ^ _ arrive as bytes that crossterm calls
@@ -30,8 +28,6 @@ pub fn own(k: &KeyEvent, kitty: bool) -> Option<Own> {
     }
     match k.code {
         KeyCode::Char(']') if m == Mods::CONTROL => Some(Own::Tabs),
-        KeyCode::PageUp if m == Mods::SHIFT => Some(Own::PageUp),
-        KeyCode::PageDown if m == Mods::SHIFT => Some(Own::PageDown),
         // Terminals differ in whether they name the key (`,` with shift) or the character (`<`).
         KeyCode::Char(c) if m.intersects(Mods::CONTROL | Mods::SUPER) && !m.contains(Mods::ALT) => {
             match (c, m.contains(Mods::SHIFT)) {

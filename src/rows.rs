@@ -1,14 +1,13 @@
-//! Rows of styled text: written to the terminal, wrapped, and copied. Which columns a character
+//! Rows of styled text: written to the terminal, wrapped, and compared. Which columns a character
 //! takes is what the server says, never what this terminal might think.
 
 use crate::view::{Run, Style};
 use std::fmt::Write;
-use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     pub runs: Vec<Run>,
-    /// It goes on in the next row (copying joins them).
+    /// It goes on in the next row (they're one line).
     pub wraps: bool,
 }
 
@@ -24,16 +23,15 @@ fn cells(run: &Run) -> impl Iterator<Item = (&str, usize)> {
     a.into_iter().flatten().chain(b.into_iter().flatten())
 }
 
-fn sgr(out: &mut String, s: &Style, selected: bool) {
+fn sgr(out: &mut String, s: &Style) {
     out.push_str("\x1b[0");
-    let inverse = s.inverse != selected;
     for (on, code) in [
         (s.bold, 1),
         (s.faint, 2),
         (s.italic, 3),
         (s.underline, 4),
         (s.blink, 5),
-        (inverse, 7),
+        (s.inverse, 7),
         (s.invisible, 8),
         (s.strikethrough, 9),
     ] {
@@ -55,21 +53,15 @@ fn certain(s: &str) -> bool {
     matches!((c.next(), c.next()), (Some(a), None) if a < '\u{300}' || ('\u{2010}'..'\u{2600}').contains(&a))
 }
 
-/// Draw a row on screen line `y`, `width` columns wide, with the columns `selected` inverted.
-pub fn draw(out: &mut String, y: usize, width: usize, row: &Row, selected: Range<usize>) {
-    let _ = write!(out, "\x1b[{};1H", y + 1);
+/// Print a row where the cursor is, at a line's start, and clear the rest of that line.
+pub fn print(out: &mut String, width: usize, row: &Row) {
     let mut col = 0;
     let mut sure = true;
     'row: for run in &row.runs {
-        let mut inverted = None;
+        sgr(out, &run.style);
         for (text, w) in cells(run) {
             if col + w > width {
                 break 'row;
-            }
-            let now = selected.contains(&col);
-            if inverted != Some(now) {
-                sgr(out, &run.style, now);
-                inverted = Some(now);
             }
             if !sure {
                 let _ = write!(out, "\x1b[{}G", col + 1);
@@ -82,8 +74,29 @@ pub fn draw(out: &mut String, y: usize, width: usize, row: &Row, selected: Range
     out.push_str("\x1b[0m");
     if col < width {
         // The cursor is where the text ends only if this terminal agrees about its width.
-        let _ = write!(out, "\x1b[{}G\x1b[K", col + 1);
+        if !sure {
+            let _ = write!(out, "\x1b[{}G", col + 1);
+        }
+        out.push_str("\x1b[K");
     }
+}
+
+/// The columns it takes.
+pub fn width(row: &Row) -> usize {
+    row.runs.iter().flat_map(cells).map(|c| c.1).sum()
+}
+
+/// Whether they look the same, however they're cut into runs and whether blank ends are there.
+pub fn same(a: &Row, b: &Row) -> bool {
+    let all = |r: &Row| {
+        let mut c: Vec<(String, usize, Style)> =
+            r.runs.iter().flat_map(|run| cells(run).map(|(t, w)| (t.to_string(), w, run.style))).collect();
+        while c.last().is_some_and(|(t, _, s)| t.trim().is_empty() && *s == Style::default()) {
+            c.pop();
+        }
+        c
+    };
+    all(a) == all(b)
 }
 
 /// A line of scrollback, wrapped to `width`.
@@ -113,19 +126,6 @@ pub fn wrap(runs: &[Run], width: usize) -> Vec<Row> {
     rows
 }
 
-/// The text in these columns.
-pub fn text(row: &Row, columns: Range<usize>) -> String {
-    let mut out = String::new();
-    let mut col = 0;
-    for (text, w) in row.runs.iter().flat_map(cells) {
-        if columns.contains(&col) {
-            out.push_str(text);
-        }
-        col += w;
-    }
-    out
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -134,14 +134,18 @@ pub mod tests {
         Row { runs: vec![Run { text: text.into(), ..Default::default() }], wraps: false }
     }
 
+    fn row_of(text: &str, cells: Vec<[u16; 2]>) -> Row {
+        Row { runs: vec![Run { text: text.into(), cells, ..Default::default() }], wraps: false }
+    }
+
     #[test]
     fn a_row_is_cut_to_the_width_and_cleaned() {
         let mut out = String::new();
-        draw(&mut out, 2, 4, &row("ab\x1bcdef"), 0..0);
-        assert_eq!(out, "\x1b[3;1H\x1b[0mab c\x1b[0m");
+        print(&mut out, 4, &row("ab\x1bcdef"));
+        assert_eq!(out, "\x1b[0mab c\x1b[0m");
         out.clear();
-        draw(&mut out, 0, 4, &row("abc"), 1..2);
-        assert_eq!(out, "\x1b[1;1H\x1b[0ma\x1b[0;7mb\x1b[0mc\x1b[0m\x1b[4G\x1b[K");
+        print(&mut out, 4, &row("abc"));
+        assert_eq!(out, "\x1b[0mabc\x1b[0m\x1b[K");
     }
 
     #[test]
@@ -149,11 +153,13 @@ pub mod tests {
         let run = Run { text: "a漢字b".into(), cells: vec![[0, 1], [1, 2], [4, 2], [7, 1]], ..Default::default() };
         let rows = wrap(std::slice::from_ref(&run), 4);
         assert_eq!(rows.len(), 2);
-        assert_eq!((text(&rows[0], 0..9), text(&rows[1], 0..9)), ("a漢".into(), "字b".into()));
+        assert!(same(&rows[0], &row_of("a漢", vec![[0, 1], [1, 2]])));
+        assert!(same(&rows[1], &row_of("字b  ", vec![[0, 2], [3, 1], [4, 1], [5, 1]])));
+        assert!(!same(&rows[0], &rows[1]));
         assert!(rows[0].wraps && !rows[1].wraps);
         let mut out = String::new();
-        draw(&mut out, 0, 9, &rows[1], 0..0);
-        assert_eq!(out, "\x1b[1;1H\x1b[0m字\x1b[3Gb\x1b[0m\x1b[4G\x1b[K");
+        print(&mut out, 9, &rows[1]);
+        assert_eq!(out, "\x1b[0m字\x1b[3Gb\x1b[0m\x1b[K");
         assert_eq!(wrap(&[], 4).len(), 1);
     }
 
@@ -161,7 +167,7 @@ pub mod tests {
     fn bad_cells_from_a_server_do_no_harm() {
         let run = Run { text: "漢".into(), cells: vec![[1, 9], [900, 0]], ..Default::default() };
         let mut out = String::new();
-        draw(&mut out, 0, 9, &Row { runs: vec![run], wraps: false }, 0..0);
+        print(&mut out, 9, &Row { runs: vec![run], wraps: false });
         assert!(out.contains('?'));
     }
 }

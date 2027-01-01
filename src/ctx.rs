@@ -51,11 +51,7 @@ pub fn plain(s: &str) -> String {
 
 /// `~` for the home folder.
 fn short_folder(f: &str) -> String {
-    let home = match crate::remote::get() {
-        Some(r) => Ok(r.home.clone()),
-        None => std::env::var("HOME"),
-    };
-    match home {
+    match std::env::var("HOME") {
         Ok(h) if h.len() > 1 && (f == h || f.starts_with(&format!("{h}/"))) => format!("~{}", &f[h.len()..]),
         _ => f.to_string(),
     }
@@ -84,8 +80,7 @@ pub fn tab_from(t: &TabInfo, window_name: Option<&str>, depth: usize) -> Tab {
 fn parse_tabs(json: &str) -> Result<Vec<Tab>, String> {
     let list: TabList = serde_json::from_str(json).map_err(|e| format!("ctx's list of tabs didn't make sense: {e}"))?;
     // Not the tab this runs in: it would be showing itself.
-    let own: Option<u64> =
-        std::env::var("CTX_TAB").ok().filter(|_| crate::remote::get().is_none()).and_then(|t| t.parse().ok());
+    let own: Option<u64> = std::env::var("CTX_TAB").ok().and_then(|t| t.parse().ok());
     let mut out: Vec<Tab> = Vec::new();
     for w in &list.windows {
         for t in &w.tabs {
@@ -124,21 +119,10 @@ pub fn version() -> Option<String> {
     said.find(" (ctx ").map(|at| said[at + 1..].to_string())
 }
 
-/// This sentence, ready to run: here, or on the machine the tabs are on.
-pub fn command(words: &[String]) -> Command {
-    match crate::remote::get() {
-        Some(r) => crate::remote::ctx(r, words),
-        None => {
-            let mut c = Command::new(program());
-            c.args(words);
-            c
-        }
-    }
-}
-
 /// Run one sentence; what it printed, or the reason it gives for not doing it.
 fn ctx(words: &[String]) -> Result<String, String> {
-    let out = command(words).stdin(Stdio::null()).output().map_err(|e| no_ctx(&program(), &e))?;
+    let program = program();
+    let out = Command::new(&program).args(words).stdin(Stdio::null()).output().map_err(|e| no_ctx(&program, &e))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -147,7 +131,7 @@ fn ctx(words: &[String]) -> Result<String, String> {
     Err(plain(why.trim()))
 }
 
-pub fn sentence(words: &[&str]) -> Vec<String> {
+fn sentence(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 

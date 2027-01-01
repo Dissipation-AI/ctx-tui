@@ -86,50 +86,17 @@ impl Tui {
     }
 
     fn start(&self) {
-        self.start_with("");
-    }
-
-    /// With a pbcopy that keeps the text, and an ssh that logs in to `inner`'s machine: this one.
-    fn start_with(&self, words: &str) {
-        let (bin, inner) = (self.outer.dir.join("bin"), self.inner.dir.display());
-        if !bin.exists() {
-            std::fs::create_dir(&bin).unwrap();
-            let real = Command::new("sh").args(["-c", "command -v \"$0\"", &ctx_bin()]).output().unwrap();
-            let real = String::from_utf8(real.stdout).unwrap();
-            let copied = self.outer.dir.join("copied");
-            for (name, does) in [
-                ("pbcopy", format!("cat >{}", copied.display())),
-                (
-                    "ssh",
-                    format!(
-                        "echo \"$@\" >>{}/ssh.log\nfor w; do :; done\nCTX_HOME={inner} HOME={inner}/home PATH={}:$PATH exec sh -c \"$w\"",
-                        self.outer.dir.display(),
-                        bin.display()
-                    ),
-                ),
-                ("ctx", format!("exec {} \"$@\"", real.trim())),
-            ] {
-                std::fs::write(bin.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
-                std::fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            }
-        }
         if !self.outer.ctx(&["list", "tabs"]).contains("\"T\"") {
             self.outer.ctx(&["open", "tab", "named", "T"]);
         }
         let run = format!(
-            "env -u CTX_TAB -u SSH_CONNECTION PATH={}:$PATH CTX_BIN={} CTX_HOME={} {} {words}",
-            bin.display(),
-            // Over ssh nothing here needs a ctx, or knows where the other machine keeps its own.
-            if words.starts_with("on ") { "/none".into() } else { ctx_bin() },
-            if words.starts_with("on ") { self.outer.dir.join("tui").display().to_string() } else { inner.to_string() },
+            "env -u CTX_TAB CTX_BIN={} CTX_HOME={} {}",
+            ctx_bin(),
+            self.inner.dir.display(),
             env!("CARGO_BIN_EXE_ctx-tui")
         );
         self.outer.ctx(&["run", "in", "T", &run, "without", "waiting"]);
-        self.sees("Tabs ctrl-]");
-    }
-
-    fn copied(&self) -> String {
-        std::fs::read_to_string(self.outer.dir.join("copied")).unwrap()
+        self.titled("ctrl-] for tabs");
     }
 
     fn screen(&self) -> Vec<String> {
@@ -144,6 +111,56 @@ impl Tui {
         while !self.screen().iter().any(|l| l.contains(text)) {
             assert!(start.elapsed() < Duration::from_secs(10), "no {text:?} in\n{}", self.screen().join("\n"));
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The terminal's title, which names the tab.
+    #[track_caller]
+    fn titled(&self, text: &str) {
+        let start = Instant::now();
+        while !self.outer.ctx(&["list", "tabs"]).contains(text) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {text:?} in {}", self.outer.ctx(&["list", "tabs"]));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The terminal has all of the tab in its own scrollback, every line once.
+    #[track_caller]
+    fn has_all(&self) {
+        let read = |s: &Server, tab: &str| -> Vec<String> {
+            let all = match tab {
+                "T" => s.ctx(&["read", "everything", "in", tab]),
+                _ => s.ctx(&["read", "everything", "in", "tab", tab]),
+            };
+            // ctx keeps what's cleared too, above this line. (The tab has one as well when a program in
+            // it cleared, as `clear` does on Linux.)
+            let from = all.rfind("saved record]").map_or(0, |i| i + 13);
+            let mut l: Vec<String> = all[from..].trim_start().lines().map(|l| l.trim_end().to_string()).collect();
+            while l.last().is_some_and(|l| l.is_empty()) {
+                l.pop();
+            }
+            l
+        };
+        let start = Instant::now();
+        loop {
+            let (has, tab) = (read(&self.outer, "T"), read(&self.inner, "1"));
+            // From where it began: the shell this was started from is above.
+            let has = has[has.iter().rposition(|l| *l == tab[0]).unwrap_or(0)..].to_vec();
+            if has == tab {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(8) {
+                let at = has.iter().zip(&tab).position(|(a, b)| a != b).unwrap_or(has.len().min(tab.len()));
+                let near = |l: &[String]| l[at.saturating_sub(3).min(l.len())..(at + 5).min(l.len())].join("\n");
+                panic!(
+                    "{} and {} lines, differing at {at}:\n{}\n\nthe tab:\n{}",
+                    has.len(),
+                    tab.len(),
+                    near(&has),
+                    near(&tab)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
 
@@ -185,8 +202,8 @@ impl Tui {
         while start.elapsed() < Duration::from_secs(5) {
             let mut inner: Vec<String> =
                 self.inner.ctx(&["read", "tab", "1"]).lines().map(|l| l.trim_end().to_string()).collect();
-            inner.resize(ROWS - 1, String::new());
-            both = (self.screen()[..ROWS - 1].to_vec(), inner);
+            inner.resize(ROWS, String::new());
+            both = (self.screen(), inner);
             if both.0 == both.1 {
                 return;
             }
@@ -211,19 +228,17 @@ fn switching_opening_searching_and_closing() {
     t.type_in("Dev server");
     t.sees("Enter opens a new one named \"Dev server\"");
     t.press("enter");
-    t.sees("Dev server  /");
+    t.titled("Dev server - ");
     t.enter("sleep 321");
-    t.sees("Dev server  sleep 321");
+    t.titled("Dev server - ");
+    t.sees("sleep 321");
 
-    // Back and forth, by key and by button. Terminals say ctrl-> in two ways.
+    // Back and forth. Terminals say ctrl-> in two ways.
     t.press("ctrl->");
     t.draws("first-42");
     t.type_in("\x1b[44;6u");
-    t.sees("Dev server  sleep 321");
-    t.click("‹");
-    t.draws("first-42");
-    t.click("›");
-    t.sees("Dev server  sleep 321");
+    t.titled("Dev server - ");
+    t.sees("sleep 321");
 
     // Terminals without those keys: ctrl-], then < or > or an arrow.
     t.press("ctrl-]");
@@ -233,13 +248,15 @@ fn switching_opening_searching_and_closing() {
     t.press("ctrl-]");
     t.sees("Search");
     t.press("right");
-    t.sees("Dev server  sleep 321");
+    t.titled("Dev server - ");
+    t.sees("sleep 321");
 
-    // The list: by search, and by clicking.
-    t.click("Tabs");
+    // The list: by search, and with escape back to the same tab.
+    t.press("ctrl-]");
     t.sees("Search");
     t.press("escape");
-    t.sees("Dev server  sleep 321");
+    t.titled("Dev server - ");
+    t.sees("sleep 321");
     t.press("ctrl-]");
     t.sees("Search");
     t.press("up");
@@ -248,7 +265,8 @@ fn switching_opening_searching_and_closing() {
     t.press("ctrl-]");
     t.type_in("321");
     t.press("enter");
-    t.sees("Dev server  sleep 321");
+    t.titled("Dev server - ");
+    t.sees("sleep 321");
 
     // `ctx show` from elsewhere brings a tab here.
     t.inner.ctx(&["show", "tab", "1"]);
@@ -274,7 +292,7 @@ fn switching_opening_searching_and_closing() {
     t.start();
     t.draws("first-42");
 
-    // Killed, it leaves the terminal as it was: the shell's screen is back.
+    // Killed, it leaves a terminal that works, with the tab's text above.
     let me = t.inner.dir.display().to_string();
     let ps = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output().unwrap();
     let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
@@ -288,7 +306,9 @@ fn switching_opening_searching_and_closing() {
         .0;
     Command::new("kill").arg(pid).status().unwrap();
     t.outer.ctx(&["wait", "until", "T", "is", "idle"]);
-    t.sees("% env -u");
+    t.enter("echo shell-$((1+1))");
+    t.sees("shell-2");
+    t.sees("first-42");
     t.start();
     t.draws("first-42");
 
@@ -297,7 +317,7 @@ fn switching_opening_searching_and_closing() {
     t.sees("Search");
     t.sees("ended.");
     t.press("enter");
-    t.sees("Other  /");
+    t.titled("Other - ");
     t.enter("exit");
     t.outer.ctx(&["wait", "until", "T", "is", "idle"]);
     t.enter("echo back-$((1+1))");
@@ -305,47 +325,41 @@ fn switching_opening_searching_and_closing() {
 }
 
 #[test]
-fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
+fn the_terminal_gets_the_tab_and_programs_their_keys_and_mouse() {
     let t = Tui::new("b");
     t.start();
 
-    // Scrolling up with nothing above doesn't stop the tab from being shown.
-    t.enter("clear; printf '\\033[3J'; echo no''thing");
-    t.sees("nothing");
-    t.mouse(64, (5, 5), 'M');
-    t.inner.ctx(&["run", "in", "tab", "1", "echo still li''ve"]);
-    t.sees("still live");
-
-    // Scrollback, wide characters and colours: what's drawn is what the tab has.
-    t.enter("clear; seq 1 300; echo '漢字 é 🎉 end'; printf '\\033[31mred\\033[0m │%s│\\n' ──");
+    // The terminal's own scrollback gets every line, once: with long lines, wide characters, and
+    // output that comes faster than it's drawn.
+    t.enter("seq 1 300; echo '漢字 é 🎉 end'; printf '\\033[31mred\\033[0m │%s│\\n' ──");
     t.draws("│──│");
-    t.mouse(64, (5, 5), 'M');
-    t.sees("3 lines up");
-    t.type_in("\x1b[5;2~\x1b[5;2~");
-    t.sees("79 lines up");
-    t.sees("200");
-    // Output that comes meanwhile doesn't move what's being read.
-    t.inner.ctx(&["run", "in", "tab", "1", "echo moved"]);
-    t.sees("79 lines up");
-    t.type_in("x");
-    t.draws("% x");
-    t.press("backspace");
-
-    // Dragging copies, across lines.
-    t.enter("clear; echo alpha beta; echo gamma");
-    t.draws("gamma");
-    let y = t.screen().iter().position(|l| l == "alpha beta").unwrap();
-    t.mouse(0, (6, y), 'M');
-    t.mouse(32, (2, y + 1), 'M');
-    t.mouse(0, (2, y + 1), 'm');
-    t.sees("Copied 8 characters.");
-    if cfg!(target_os = "macos") {
-        assert_eq!(t.copied(), "beta\ngam");
-    }
+    t.has_all();
+    t.enter("for i in $(seq 30); do printf 'long %s ' $i $(seq 60); echo; sleep 0.05; done; echo do''ne");
+    t.sees("done");
+    t.draws("done");
+    t.has_all();
+    t.enter("seq 1 3000; echo se''qd");
+    t.sees("seqd");
+    t.has_all();
+    // So does what's printed when the tab is brought back.
+    t.inner.ctx(&["open", "tab", "named", "Other"]);
+    t.inner.ctx(&["show", "Other"]);
+    t.titled("Other - ");
+    t.enter("echo oth''er");
+    t.sees("other");
+    t.inner.ctx(&["show", "tab", "1"]);
+    t.draws("seqd");
+    t.has_all();
+    t.press("ctrl-]");
+    t.sees("Search");
+    t.press("escape");
+    t.has_all();
+    t.enter("clear; printf '\\033[3J'; echo cle''ared");
+    t.draws("cleared");
 
     // Every byte typed reaches the program; ctrl-] does when pressed twice.
     t.enter("clear; cat -v");
-    t.sees("cat -v");
+    wait("cat", || t.inner.ctx(&["list", "tabs"]).contains("busy: clear; cat -v"));
     t.type_in("\x02\x01\x1b[A\x1bf\x1b[1;5D\x1b[Z\x1f");
     t.press("ctrl-]");
     t.sees("Search");
@@ -362,48 +376,21 @@ fn programs_get_their_keys_and_mouse_and_text_can_be_copied() {
     t.mouse(64, (9, 4), 'M');
     t.enter("");
     t.sees("^[[<0;10;5M^[[<0;10;5m^[[<64;10;5M");
-    t.click("Tabs");
+    t.press("ctrl-]");
     t.sees("Search");
     t.press("escape");
     t.press("ctrl-c");
     t.enter("printf '\\033[?1000l'");
 
-    // A full-screen program without the mouse: the wheel moves it, and it gives the screen back.
+    // A full-screen program is on the other screen, and leaves nothing behind.
     t.enter("clear; seq 1 200 | less");
-    t.draws("38");
-    t.mouse(65, (5, 5), 'M');
-    t.draws("41");
+    t.draws("39");
+    t.press("down");
+    t.draws("40");
     t.press("q");
     t.enter("echo after-$((1+1))");
     t.draws("after-2");
-}
-
-#[test]
-fn another_machines_tabs_are_shown_and_copied_from_here() {
-    let t = Tui::new("c");
-    t.start_with("on box");
-    t.enter("clear; echo 'it'\\''s é here'");
-    t.draws("it's é here");
-    if cfg!(target_os = "macos") {
-        let y = t.screen().iter().position(|l| l == "it's é here").unwrap();
-        t.mouse(0, (0, y), 'M');
-        t.mouse(32, (10, y), 'M');
-        t.mouse(0, (10, y), 'm');
-        t.sees("Copied 11 characters.");
-        assert_eq!(t.copied(), "it's é here");
-        // What a program there copies comes here too.
-        t.enter("clear; printf '\\033]52;c;ZnJvbSBpdA==\\a'; echo so''nt");
-        t.sees("sont");
-        wait("the program's text", || t.copied() == "from it");
-    }
-    // A name with a space gets there whole.
-    t.press("ctrl-]");
-    t.sees("Search");
-    t.enter("Dev server");
-    wait("the tab", || t.inner.ctx(&["list", "tabs"]).contains("Dev server"));
-    let log = std::fs::read_to_string(t.outer.dir.join("ssh.log")).unwrap();
-    assert!(log.lines().all(|l| l.contains(" box ")), "{log}");
-    assert!(log.lines().skip(1).all(|l| l.contains("BatchMode=yes")), "{log}");
+    t.has_all();
 }
 
 /// What ctx-tui says, and that it fails, with this as its ctx.

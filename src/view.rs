@@ -5,7 +5,7 @@ use crate::Event;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::SyncSender;
 
 /// The version of the format this reads.
@@ -213,7 +213,8 @@ impl View {
     /// ones of an earlier view still queued can be told.
     pub fn open(serial: u64, events: &SyncSender<Event>) -> Result<View, String> {
         let program = crate::ctx::program();
-        let mut child = crate::ctx::command(&crate::ctx::sentence(&["view", "as", "json"]))
+        let mut child = Command::new(&program)
+            .args(["view", "as", "json"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -228,12 +229,7 @@ impl View {
                 return Err(format!("ctx writes format {format} for viewers and ctx-tui reads {FORMAT}: {UPDATE}"));
             }
             Ok(Some(Line { ended: Some(e), .. })) => return Err(e.message),
-            _ => {
-                return Err(match crate::remote::get() {
-                    Some(r) => format!("ctx on {} is missing or too old for this ctx-tui: {UPDATE}", r.host),
-                    None => format!("{} is too old for this ctx-tui: {UPDATE}", program.display()),
-                });
-            }
+            _ => return Err(format!("{} is too old for this ctx-tui: {UPDATE}", program.display())),
         }
         let tx = events.clone();
         std::thread::spawn(move || {
