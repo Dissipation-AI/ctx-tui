@@ -153,16 +153,21 @@ fn goes_on(row: &Row, next: &Row, width: usize) -> bool {
 
 /// Draw the rows that differ from what's there.
 pub fn draw(out: &mut String, there: &[Row], screen: &[Row], width: usize) {
-    let mut drawn = false;
-    for (y, row) in screen.iter().enumerate() {
-        let on = drawn && goes_on(&screen[y - 1], row, width);
-        drawn = there.get(y) != Some(row);
-        if drawn {
-            if !on {
-                out.push_str(&format!("\x1b[{};1H", y + 1));
-            }
-            rows::print(out, width, row);
+    let mut drawn: Vec<bool> = screen.iter().enumerate().map(|(y, row)| there.get(y) != Some(row)).collect();
+    // A row that goes on in one that's drawn is drawn again with it, so the terminal joins them.
+    for y in (1..screen.len()).rev() {
+        drawn[y - 1] |= drawn[y] && goes_on(&screen[y - 1], &screen[y], width);
+    }
+    // Cleared first: in some terminals a row that went on in the next still does when it's only
+    // drawn over.
+    for y in (0..screen.len()).filter(|y| drawn[*y]) {
+        out.push_str(&format!("\x1b[{};1H\x1b[2K", y + 1));
+    }
+    for (y, row) in screen.iter().enumerate().filter(|(y, _)| drawn[*y]) {
+        if y == 0 || !goes_on(&screen[y - 1], row, width) {
+            out.push_str(&format!("\x1b[{};1H", y + 1));
         }
+        rows::print(out, width, row);
     }
 }
 
